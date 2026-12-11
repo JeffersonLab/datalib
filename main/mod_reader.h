@@ -17,7 +17,10 @@ namespace MODInspect
 inline const std::string magic = "XXXXQDPLazyDiskMapObjFileXXXX";
 
 // QDP primitives and descriptor lengths are big endian. Positions are a
-// single big-endian 128-bit item (including on little-endian writer hosts).
+// 16-byte QDP private stream-position slot, byte-swapped as a single item.
+// Only its low 64 bits are the file offset on a 64-bit stream implementation.
+// Older writers can leave nonzero stream state/padding in the upper half;
+// QDP's convertFromPrivate likewise ignores that half when pos_type is 64-bit.
 class Reader
 {
   std::istream& in;
@@ -50,7 +53,7 @@ public:
   }
   uint64_t position()
   {
-    if (number(8) != 0) throw std::runtime_error("MOD: offset exceeds 64 bits");
+    bytes(8); // Opaque upper stream state; still included in the index CRC.
     return number(8);
   }
   uint64_t left() const { return remaining; }

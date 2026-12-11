@@ -25,10 +25,12 @@ inspection works even when the index is missing or corrupt. Index validation
 does not validate the lattice payloads or their individual checksums.
 
 Format: big-endian descriptor(magic), uint32 version, descriptor(metadata),
-16-byte big-endian index offset; opaque values; uint32 key count, then repeated
-(descriptor(serialized key), 16-byte big-endian value offset), uint32 CRC32.
-Descriptors are an int32 byte count followed by that many bytes. Offsets larger
-than 64 bits are rejected. No QDP++, Chroma, or harom library is required.
+16-byte QDP index-position slot; opaque values; uint32 key count, then repeated
+(descriptor(serialized key), 16-byte QDP value-position slot), uint32 CRC32.
+Descriptors are an int32 byte count followed by that many bytes. Positions use the low 64 bits of QDP's 16-byte stream-position slots.
+The upper bytes can contain opaque state from older writers and are ignored,
+as in QDP's 64-bit stream conversion; all index bytes still enter the CRC.
+Decoded offsets must remain inside the file and the appropriate data region. No QDP++, Chroma, or harom library is required.
 
 Reference: JeffersonLab/harom devel, commit
 0b40235635ed04ded984177e7c2f6971dc38e4d5, mainprogs/main/modkeys.cc,
@@ -42,3 +44,5 @@ Build with the normal datalib build. Independent binary-format integration tests
 Tests cover both key types, XML escaping, empty maps, unknown types, malformed
 and truncated indices, CRC errors, unsupported versions, value-command
 rejection, metadata independent of the index, and a sparse index beyond 4 GiB.
+
+Nonzero upper stream-position bytes are covered by the integration fixtures.

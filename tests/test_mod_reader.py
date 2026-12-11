@@ -12,11 +12,11 @@ import zlib
 
 exe = pathlib.Path(sys.argv[1]).resolve()
 u32 = lambda n: struct.pack('>I', n)
-pos = lambda n: n.to_bytes(16, 'big')
+pos = lambda n, state=0: (n | (state << 64)).to_bytes(16, 'big')
 desc = lambda b: u32(len(b)) + b
 magic = desc(b'XXXXQDPLazyDiskMapObjFileXXXX')
 
-def fixture(path, kind='eigenVecsTimeSlice', keys=None, index=None):
+def fixture(path, kind='eigenVecsTimeSlice', keys=None, index=None, position_state=0):
     meta = f'<MODMetaData><id>{kind}</id></MODMetaData>'.encode()
     if keys is None:
         keys = [struct.pack('>ii', 7, 11), struct.pack('>ii', 2, 3)]
@@ -25,9 +25,9 @@ def fixture(path, kind='eigenVecsTimeSlice', keys=None, index=None):
     if index is None:
         index = value_start + 19
     # Arbitrary undecodable payload. A sparse >4 GiB fixture verifies seeking.
-    table = u32(len(keys)) + b''.join(desc(k) + pos(value_start) for k in keys)
+    table = u32(len(keys)) + b''.join(desc(k) + pos(value_start, position_state) for k in keys)
     with path.open('wb') as f:
-        f.write(header + pos(index))
+        f.write(header + pos(index, position_state))
         f.write(b'not a lattice value')
         f.seek(index)
         f.write(table + u32(zlib.crc32(table)))
@@ -68,6 +68,20 @@ with tempfile.TemporaryDirectory() as tmp:
     run(db, 'keys', ok=False)
     bad_table = u32(1) + desc(struct.pack('>ii', 0, 0)) + pos(index + 1)
     db.write_bytes(raw[:index] + bad_table + u32(zlib.crc32(bad_table)))
+    run(db, 'keys', ok=False)
+    # Old QDP stream positions may contain opaque nonzero upper bytes.
+    # Exercise both the header index slot and each key's value-position slot.
+    fixture(db, position_state=0x00007fff5d154940)
+    assert run(db, 'keys').splitlines() == [
+        'KeyTimeSliceColorVec_t: t_slice= 7 colorvec= 11',
+        'KeyTimeSliceColorVec_t: t_slice= 2 colorvec= 3']
+    run(db, 'keysxml', out)
+    assert [(int(e.findtext('t_slice')), int(e.findtext('colorvec')))
+            for e in ET.parse(out).getroot()] == [(7,11),(2,3)]
+    # Ignored state bytes remain part of the serialized index CRC.
+    raw_state = db.read_bytes()
+    value_state = index + 4 + 4 + 8
+    db.write_bytes(raw_state[:value_state] + bytes([raw_state[value_state] ^ 1]) + raw_state[value_state+1:])
     run(db, 'keys', ok=False)
     fixture(db, keys=[b'wrong key'])
     run(db, 'keys', ok=False)

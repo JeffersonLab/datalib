@@ -56,3 +56,12 @@ comparisons. The runtime Python checks require `python3` (skip status 77 if
 unavailable). These use synthetic software inputs, separately from the full
 native-double NPT/CORR_SUPERB regression documented under
 [reorganization validation](reorg/README.md).
+
+## Read-only MOD inspection
+
+Use `dbutil colorvec.mod meta`, `dbutil colorvec.mod keys`, or
+`dbutil colorvec.mod keysxml colorvec.keys.xml` for MapObjectDisk files.
+The reader accepts older QDP position slots with nonzero upper state bytes,
+using the low 64-bit file offset as QDP does on 64-bit streams. Bounds and index
+CRC checks still apply. Key inspection does not read or validate lattice values.
+See `main/mod_reader.txt` for the wire layout and supported key types.
