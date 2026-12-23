@@ -11,6 +11,7 @@ namespace Hadron
   // must outlive this object. Only the meson case needs a cross-term sum.
   class PfaffianSum
   {
+    friend class PfaffianMesonBatch;
     using Complex = std::complex<double>;
     using Tensor = PfaffianBlocks::Tensor;
     using Times = Datalib::Model::Array1dO<int>;

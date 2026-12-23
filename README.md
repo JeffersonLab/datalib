@@ -81,6 +81,27 @@ four mesons use `pfaffian_dense.h`. A caller-owned `PfaffianBaryonCache`
 shares bare transformed sinks across sources. Its inputs must stay alive
 and unchanged at stable addresses until the cache is destroyed.
 
+### Experimental shared meson schedule
+
+For a set of pure meson keys with the **same point-to-time binding**, include
+[`pfaffian_meson_batch.h`](include/datalib/superb/pfaffian_meson_batch.h) and
+construct `Hadron::PfaffianMesonBatch batch(map)`. The caller checks the
+time windows. The plan collects coefficients separately per key, then
+shares identical directed traces, products and open matrix paths across
+keys. It owns its schedule. Call `batch.evaluate(absolute_times, data)`
+once per slice, with the same data interface as `PfaffianSum`. Results
+follow `map.corrs` order. Apply boundary conditions per key afterwards.
+
+`pathCount()` counts matrix multiplications per slice. The planner compares
+first-seen trace order with a traversal grouping shared length-three paths.
+Both release matrix slots at last use. `originalPeakMatrices()` and
+`peakMatrices()` give the initial and selected slot counts. Multiply the
+latter by `sizeof(std::complex<double>) * dimension²` for the required
+path payload. The third argument to `evaluate` is a byte budget for these
+matrices only, default 64 MiB. Exceeding it throws `std::length_error`
+before tensor lookup. Inputs, metadata, scalar tables and library workspace
+are additional. Use smaller batches or the per-key evaluator if needed.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested
