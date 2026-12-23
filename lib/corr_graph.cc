@@ -1,48 +1,8 @@
 /*! Shared version-4 no-Stich graph format, used by Redstar and redstar-datalib. */
 #include "datalib/graph/corr_graph.h"
 #include <stdexcept>
+#include "graph_map_io.h"
 namespace Hadron {
-  //! Read a MapObject via binary
-  template<typename K, typename V>
-  inline
-  void read(BinaryReader& bin, MapObject<K,V>& input)
-  {
-    input.clear();
-
-    int array_size;
-    read(bin, array_size);
-      
-    // Get the elements one by one
-    for(int i=0; i < array_size; i++) 
-    {
-      K key;
-      V val;
-
-      read(bin, key);
-      read(bin, val);
-
-      input.insert(key, val);
-    } 
-  }
-
-
-  //----------------------------------------------------------------------------
-  //! Write a MapObject in binary
-  template<typename K, typename V>
-  inline
-  void write(BinaryWriter& bin, const MapObject<K,V>& param)
-  {
-    int array_size = param.size();
-    write(bin, array_size);
-
-    for(auto iter = param.begin(); iter != param.end(); ++iter)
-    {
-      write(bin, iter->first);
-      write(bin, iter->second);
-    }
-  }
-
-
 namespace {
 void requireVersion(int version) {
   if(version!=CorrGraphFormatVersion)

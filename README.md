@@ -47,6 +47,40 @@ serialization, correlator storage and FILEDB records. Format-3 fixtures
 are used to test rejection. The provenance JSON files record the sources
 and historical fixture generation.
 
+## Pfaffian maps
+
+Use `view_corr_pfaffian corr_pfaffian_map.bin` for a summary and an example
+term. Supply an optional case-sensitive field word as the second argument
+to inspect a particular pairing. Uppercase letters indicate barred fields.
+
+The public API in `<datalib/graph/corr_pfaffian.h>` provides
+`Hadron::CorrPfaffianMap_t`, binary `read` and `write`, and
+`Hadron::readCorrPfaffianMap(path)` for a complete file. The reader checks
+the header, keys, vertex bindings, weights and original-flavor masks. It
+reconstructs the quark counts for temporal boundary crossings. The complete
+file reader also checks for trailing bytes.
+
+The stream starts with `redstar_corr_pfaffian`, a format version, the
+correlator length, boundary sign, lattice size, decay direction, ensemble,
+two u/d conversion flags and correlator count. Each SUNClass key precedes
+a count and that many ordered field words with complex weights and pairing
+plans. Rows and columns index the word from zero. Each allowed column
+indexes the column list from zero. Tensor slots and NPoint positions
+start at one.
+
+Version 2 adds a final table keyed by the unique vertices, with the same
+single-hadron coefficients as the version-4 graph format. This allows a
+consumer without Redstar's operator factory to form the elementals. The
+reader accepts version 1 for compatibility, leaving that table empty.
+Propagators, numerical elementals and gauge fields are supplied at evaluation
+time. The FILEDB build installs `<datalib/superb/pfaffian_sum.h>` for
+consumers using their own SUPERBBLAS build. Prepare one `Hadron::PfaffianSum`
+per correlator for all its time slices. Pure meson sums use products of
+directed traces with up to six occurrences. Baryon pairs with at most
+four mesons use `pfaffian_dense.h`. A caller-owned `PfaffianBaryonCache`
+shares bare transformed sinks across sources. Its inputs must stay alive
+and unchanged at stable addresses until the cache is destroyed.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested
