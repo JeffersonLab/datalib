@@ -9,6 +9,8 @@
 #include <cctype>
 #include <climits>
 #include <complex>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <string>
@@ -17,6 +19,7 @@
 namespace Hadron
 {
   inline constexpr int CorrPfaffianFormatVersion = 2;
+  inline constexpr int CorrPfaffianEndpointVersion = 3;
 
   struct CorrPfaffianHeader
   {
@@ -68,12 +71,36 @@ namespace Hadron
     PfaffianPairing pairing;
   };
 
+  // A single point need not have balanced flavors. Its ordered fields
+  // acquire a pairing only after the endpoints have been joined.
+  struct PfaffianFactor
+  {
+    PfaffianWord word; // dense local vertex IDs 1..N, original field order
+    std::complex<double> weight;
+  };
+
+  struct PfaffianEndpoint
+  {
+    int point = 0;
+    KeyHadronSUNClassNPartNPtCorr_t::NPoint_t key;
+    std::vector<PfaffianFactor> factors;
+  };
+  using PfaffianEndpointPtr = std::shared_ptr<const PfaffianEndpoint>;
+
   struct PfaffianCorrelator
   {
     KeyHadronSUNClassNPartNPtCorr_t key;
     std::vector<PfaffianTerm> terms;
     Datalib::Model::Array1dO<int> counts;  // derived on read, for boundary crossings
+    std::vector<PfaffianEndpointPtr> endpoints; // v3 only, in NPoint order
+
+    std::size_t termCount() const;
   };
+
+  // The reference passed to the visitor is valid only during the call.
+  // The v3 traversal retains one joined word, irrespective of matrix size.
+  void forEachPfaffianTerm(const PfaffianCorrelator&,
+                           const std::function<void(const PfaffianTerm&)>&);
 
   struct CorrPfaffianMap_t
   {
@@ -85,6 +112,8 @@ namespace Hadron
     // Derived on read. Version 1 lacks the table and needs a Redstar factory.
     std::vector<HadronDispVertex_t> vertices;
     std::size_t term_count = 0;
+    std::vector<PfaffianEndpointPtr> endpoints; // unique expansions in v3
+    std::size_t factorCount() const;
   };
 
   void read(Datalib::Binary::BinaryReader&, CorrPfaffianHeader&);

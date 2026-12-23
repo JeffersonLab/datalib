@@ -62,7 +62,7 @@ file reader also checks for trailing bytes.
 
 The stream starts with `redstar_corr_pfaffian`, a format version, the
 correlator length, boundary sign, lattice size, decay direction, ensemble,
-two u/d conversion flags and correlator count. Each SUNClass key precedes
+two u/d conversion flags and correlator count. In versions 1 and 2 each SUNClass key precedes
 a count and that many ordered field words with complex weights and pairing
 plans. Rows and columns index the word from zero. Each allowed column
 indexes the column list from zero. Tensor slots and NPoint positions
@@ -81,6 +81,26 @@ four mesons use `pfaffian_dense.h`. A caller-owned `PfaffianBaryonCache`
 shares bare transformed sinks across sources. Its inputs must stay alive
 and unchanged at stable addresses until the cache is destroyed.
 
+### Version 3 endpoint maps
+
+With `CorrPfaffianEndpointVersion` (3), the header is followed by a
+dictionary of endpoint records. Each stores a one-based point number,
+the complete SUNClass NPoint, and a sequence of ordered local words and
+complex weights. Then comes one vector of zero-based endpoint references
+per requested correlator and the version 2 coefficient table. A reader
+reconstructs the key and boundary counts directly from those references.
+It validates field slots, charges and dictionary usage before any join.
+
+Use `corr.termCount()` for the logical term count and
+`Hadron::forEachPfaffianTerm(corr, visitor)` with every map version.
+Version 3 leaves `corr.terms` empty. The visitor receives a temporary
+joined term whose occurrence IDs are distinct across points. Copy it
+if it must outlive the call. Original flavors determine the joint mask
+and signs. `map.factorCount()` counts physically stored endpoint factors.
+`view_corr_pfaffian` combines flavor multiplicities for inspection
+without traversing every weighted product. Rebuild consumers against
+the matching DataLib headers and library after this API change.
+
 ### Experimental shared meson schedule
 
 For a set of pure meson keys with the **same point-to-time binding**, include
@@ -92,9 +112,20 @@ keys. It owns its schedule. Call `batch.evaluate(absolute_times, data)`
 once per slice, with the same data interface as `PfaffianSum`. Results
 follow `map.corrs` order. Apply boundary conditions per key afterwards.
 
-`pathCount()` counts matrix multiplications per slice. The planner compares
-first-seen trace order with a traversal grouping shared length-three paths.
-Both release matrix slots at last use. `originalPeakMatrices()` and
+For an unsmeared current J the provider supplies
+`generalized(J, flavor, previousTime, insertionTime, nextTime)`. The
+planner fuses the two same-flavor lines and J after collecting permutation
+signs. A standalone current uses `currentLoop(J, flavor, time)` unless
+explicitly zeroed. Construct `batch(map, zeroUnsmeared, averageExtent)`
+with the full lattice time extent for one-point averaging, or zero to
+disable it. Call `evaluateWindow(times, data)` to obtain one row of
+results per sample. Fully one-point products use a common translation
+and reuse a table of traces local to this window.
+
+`pathCount()` counts distinct matrix operations in the schedule. The
+one-point table and the ordinary paths each execute on their own time
+range. The planner compares first-seen order with grouping by shared
+length-three or length-two paths. All release slots at last use. `originalPeakMatrices()` and
 `peakMatrices()` give the initial and selected slot counts. Multiply the
 latter by `sizeof(std::complex<double>) * dimension²` for the required
 path payload. The third argument to `evaluate` is a byte budget for these

@@ -66,10 +66,9 @@ namespace Hadron
     {
       std::map<Cycle, int> trace_ids;
       std::map<Product, Coefficient> coefficients;
-      for (const auto& term : corr.terms)
-      {
+      forEachPfaffianTerm(corr, [&](const PfaffianTerm& term) {
         const auto& p = term.pairing;
-        if (!p.sign) continue;
+        if (!p.sign) return;
         const auto& w = term.word;
         const int n = int(w.vertices.size());
         if (n < 1 || n > 6)
@@ -138,7 +137,7 @@ namespace Hadron
           coefficients[product] += double(sign * parity) * term.weight;
         };
         expand(expand, 0, 0);
-      }
+      });
 
       // Compact away exact zeros before requesting any numerical data.
       collected = coefficients.size();
@@ -242,10 +241,16 @@ namespace Hadron
     PfaffianSum(const PfaffianCorrelator& c, const CorrPfaffianHeader& h)
       : corr(c), header(h)
     {
-      for (const auto& term : corr.terms)
-        for (const auto& [id, v] : term.word.vertices)
-          if (v.first.type != 'M') { mesons = false; return; }
-      collect();
+      const auto pure = [](const auto& terms) {
+        for (const auto& term : terms)
+          for (const auto& [id, v] : term.word.vertices)
+            if (v.first.type != 'M') return false;
+        return true;
+      };
+      mesons = pure(corr.terms);
+      for (const auto& e : corr.endpoints)
+        if (!pure(e->factors)) mesons = false;
+      if (mesons) collect();
     }
 
     std::size_t pairingCount() const { return pairings; }
@@ -258,8 +263,9 @@ namespace Hadron
     {
       if (mesons) return evaluateMesons(times, data);
       Complex sum{};
-      for (const auto& term : corr.terms)
+      forEachPfaffianTerm(corr, [&](const PfaffianTerm& term) {
         sum += evaluatePfaffianTerm(term, times, header, data, cache);
+      });
       return sum;
     }
   };

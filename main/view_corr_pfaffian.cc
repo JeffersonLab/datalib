@@ -28,28 +28,70 @@ namespace
     std::set<std::string> words;
     std::size_t unbalanced = 0;
     const Hadron::PfaffianCorrelator* example = nullptr;
-    const Hadron::PfaffianTerm* term = nullptr;
-    for (const auto& corr : map.corrs)
-      for (const auto& candidate : corr.terms)
-      {
-        const auto word = Hadron::pfaffianFlavorWord(candidate.word);
-        words.insert(word);
-        if (candidate.pairing.sign)
-          ++orders[candidate.pairing.rows.size()];
-        else
-          ++unbalanced;
+    Hadron::PfaffianTerm selected;
+    const auto consider = [&](const auto& corr, const auto& candidate, std::size_t count) {
+      const auto word = Hadron::pfaffianFlavorWord(candidate.word);
+      words.insert(word);
+      if (candidate.pairing.sign)
+        orders[candidate.pairing.rows.size()] += count;
+      else
+        unbalanced += count;
 
-        // With no selection, show the smallest nonvanishing pairing if one exists.
-        if (requested && word != requested)
-          continue;
-        if (!term || (candidate.pairing.sign &&
-                      (!term->pairing.sign || word.size() < term->word.prod.size())))
+      if (requested && word != requested) return;
+      if (!example || (candidate.pairing.sign &&
+          (!selected.pairing.sign || word.size() < selected.word.prod.size())))
+      {
+        example = &corr;
+        selected = candidate;
+      }
+    };
+
+    // Pairing depends only on the original flavor word. Combine identical
+    // endpoint words for the histogram and join one real example per class.
+    struct Group
+    {
+      Hadron::PfaffianEndpointPtr representative;
+      std::size_t count = 0;
+    };
+    std::map<const Hadron::PfaffianEndpoint*, std::map<std::string, Group>> groups;
+    for (const auto& e : map.endpoints)
+      for (const auto& factor : e->factors)
+      {
+        auto& group = groups[e.get()][Hadron::pfaffianFlavorWord(factor.word)];
+        if (!group.count++)
         {
-          example = &corr;
-          term = &candidate;
+          auto one = std::make_shared<Hadron::PfaffianEndpoint>();
+          one->point = e->point;
+          one->key = e->key;
+          one->factors.push_back(factor);
+          group.representative = std::move(one);
         }
       }
-    if (!term)
+    for (const auto& corr : map.corrs)
+    {
+      if (corr.endpoints.empty())
+      {
+        for (const auto& candidate : corr.terms) consider(corr, candidate, 1);
+        continue;
+      }
+      Hadron::PfaffianCorrelator sample;
+      const auto visit = [&](auto&& self, std::size_t i, std::size_t count) -> void {
+        if (i == corr.endpoints.size())
+        {
+          Hadron::forEachPfaffianTerm(sample, [&](const auto& t) { consider(corr, t, count); });
+          return;
+        }
+        for (const auto& [word, group] : groups.at(corr.endpoints[i].get()))
+        {
+          sample.endpoints.push_back(group.representative);
+          self(self, i+1, count * group.count);
+          sample.endpoints.pop_back();
+        }
+      };
+      visit(visit, 0, 1);
+    }
+    const auto* term = &selected;
+    if (!example)
       throw std::runtime_error(requested ? std::string("No term with field word ") + requested
                                          : "No terms in Pfaffian map");
 
@@ -74,9 +116,12 @@ namespace
     for (const auto& [order, count] : orders)
       std::cout << "  " << order << " x " << order << " = " << count << '\n';
 
+    if (!map.endpoints.empty())
+      std::cout << "Number of endpoints = " << map.endpoints.size() << '\n'
+                << "Number of stored factors = " << map.factorCount() << '\n';
     const auto& plan = term->pairing;
-    std::cout << "\nExample correlator (" << example->terms.size()
-              << (example->terms.size() == 1 ? " term)\n" : " terms)\n")
+    std::cout << "\nExample correlator (" << example->termCount()
+              << (example->termCount() == 1 ? " term)\n" : " terms)\n")
               << example->key
               << "Field word = " << Hadron::pfaffianFlavorWord(term->word) << '\n'
               << std::setprecision(std::numeric_limits<double>::max_digits10)

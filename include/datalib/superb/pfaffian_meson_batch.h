@@ -2,12 +2,13 @@
 
 #include <datalib/superb/pfaffian_sum.h>
 #include <numeric>
+#include <span>
 #include <tuple>
 
 namespace Hadron
 {
   // Experimental. Compile a pure-meson matrix with one common time binding.
-  // Only the symbolic schedule persists between slices. All cancellations
+  // A window can share translated one-point traces. All cancellations
   // remain local to one correlator and precede any cross-key sharing.
   class PfaffianMesonBatch
   {
@@ -20,7 +21,7 @@ namespace Hadron
 
     struct Step
     {
-      enum Kind { elementalLine, multiply, diagonal, close } kind;
+      enum Kind { elementalLine, multiply, diagonal, close, currentLoop } kind;
       Id out, a, b; // elementalLine takes a node and destination point
     };
     struct Path
@@ -30,26 +31,45 @@ namespace Hadron
     using Ends = std::array<Id, 2>;
 
     std::vector<PfaffianSum::Node> nodes;
+    // Each path step is a smeared node followed by an ordinary line,
+    // or by a generalized propagator through the indicated current.
+    std::vector<Ends> lines;
     std::vector<Step> program;
+    std::vector<Step> localProgram;
+    List localPoint, localIndex;
+    std::vector<bool> translate;
+    int averageExtent;
+    Id localTracesInBatch = 0;
     std::vector<List> products;
     std::vector<std::vector<std::pair<Id, Complex>>> rows;
     Id peak = 0, originalPeak = 0, paths = 0, traces = 0, localTraces = 0, localProducts = 0;
 
     // Canonicalize again after translating local node IDs to a common
     // numbering. Point and momentum guide rotation, never vertex equality.
-    std::vector<List> collect(const CorrPfaffianMap_t& map)
+    std::vector<List> collect(std::span<const PfaffianCorrelator> corrs,
+                              const CorrPfaffianHeader& header, bool zeroLoops)
     {
       std::vector<List> cycles;
       std::map<List, Id> traceIds, productIds;
       std::vector<std::tuple<int, std::vector<int>, Id>> order;
-      for (const auto& corr : map.corrs)
+      for (const auto& corr : corrs)
       {
-        const PfaffianSum sum(corr, map.header);
+        const PfaffianSum sum(corr, header);
         if (!sum.mesons)
           throw std::invalid_argument("Shared Pfaffian evaluation requires pure mesons");
-        localTraces += sum.traces.size();
-        localProducts += sum.products.size();
-        List labels, ids;
+        // Drop a zeroed loop's entire product before requesting any of its
+        // other factors. A connected current is never dropped by this option.
+        const auto omitted = [&](const auto& product) {
+          return zeroLoops && std::any_of(product.begin(), product.end(), [&](int id) {
+            const auto& trace = sum.traces[id];
+            return trace.size() == 1 && !sum.nodes[trace.front()].vertex.smearedP;
+          });
+        };
+        std::vector<bool> needed(sum.traces.size());
+        for (const auto& term : sum.products)
+          if (!omitted(term.first))
+            for (int id : term.first) needed[id] = true;
+        List labels, ids(sum.traces.size(), none);
         for (const auto& node : sum.nodes)
         {
           if (node.point < 1) throw std::invalid_argument("Invalid Pfaffian meson point");
@@ -61,8 +81,11 @@ namespace Hadron
           }
           labels.push_back(id);
         }
-        for (const auto& trace : sum.traces)
+        for (Id i = 0; i < sum.traces.size(); ++i)
         {
+          if (!needed[i]) continue;
+          ++localTraces;
+          const auto& trace = sum.traces[i];
           List cycle;
           for (int j : trace) cycle.push_back(labels[j]);
           List best = cycle;
@@ -74,11 +97,13 @@ namespace Hadron
           }
           auto [it, fresh] = traceIds.try_emplace(best, cycles.size());
           if (fresh) cycles.push_back(std::move(best));
-          ids.push_back(it->second);
+          ids[i] = it->second;
         }
         auto& row = rows.emplace_back();
         for (const auto& [product, weight] : sum.products)
         {
+          if (omitted(product)) continue;
+          ++localProducts;
           List key;
           for (int j : product) key.push_back(ids[j]);
           std::sort(key.begin(), key.end());
@@ -90,15 +115,16 @@ namespace Hadron
       return cycles;
     }
 
-    // A six-cycle joins two length-three paths. Traverse each connected
+    // A six-cycle joins length-three paths. A four-cycle after current
+    // fusion joins length-two paths. Traverse each connected
     // component of these joins before moving on. Short prefixes can span
     // components. Visiting a path's incidence list once keeps this linear.
-    static List cluster(const std::vector<Path>& dag, const std::vector<Ends>& roots)
+    static List cluster(const std::vector<Path>& dag, const std::vector<Ends>& roots, Id length)
     {
       std::vector<List> users(dag.size());
       for (Id i = 0; i < roots.size(); ++i)
         for (Id p : roots[i])
-          if (p != none && dag[p].length == 3) users[p].push_back(i);
+          if (p != none && dag[p].length == length) users[p].push_back(i);
 
       List order;
       std::vector<bool> seen(roots.size());
@@ -124,11 +150,13 @@ namespace Hadron
       return order;
     }
 
-    void schedule(const std::vector<List>& cycles)
+    void schedule(const std::vector<List>& cycles, const List& selected, std::vector<Step>& steps)
     {
+      std::map<Ends, Id> lineIds;
       std::map<List, Id> pathIds;
       std::vector<Path> dag;
       std::vector<Ends> roots;
+      const auto point = [&](Id line) { return nodes[lines[line][0]].point; };
       // Include the destination point in the key. The destination vertex
       // enters the next path, while its time enters this path's last line.
       const auto intern = [&](auto&& self, const Id* first, Id length, Id end) -> Id {
@@ -138,7 +166,7 @@ namespace Hadron
         Path op{length, *first, end};
         if (length > 1)
         {
-          op.a = self(self, first, length - 1, nodes[first[length-1]].point);
+          op.a = self(self, first, length - 1, point(first[length-1]));
           op.b = self(self, first + length - 1, 1, end);
         }
         const Id id = dag.size();
@@ -146,26 +174,61 @@ namespace Hadron
         pathIds.emplace(std::move(key), id);
         return id;
       };
-      for (const auto& cycle : cycles)
+      for (Id index : selected)
       {
+        const auto& trace = cycles[index];
+        if (trace.size() == 1 && !nodes[trace.front()].vertex.smearedP)
+        {
+          roots.push_back({none, none});
+          continue;
+        }
+        // Fuse only after collecting the signed products. In particular,
+        // shortening the trace must never change the permutation parity.
+        List cycle;
+        for (Id j = 0; j < trace.size(); ++j)
+        {
+          const Id a = trace[j], b = trace[(j+1) % trace.size()];
+          if (!nodes[a].vertex.smearedP)
+          {
+            if (!nodes[b].vertex.smearedP)
+              throw std::invalid_argument("Adjacent unsmeared currents require a higher propagator");
+            continue;
+          }
+          const Id current = nodes[b].vertex.smearedP ? none : b;
+          if (current != none && nodes[a].flavor != nodes[b].flavor)
+            throw std::invalid_argument("Generalized propagator requires equal line flavors");
+          const Ends line{a, current};
+          auto [it, fresh] = lineIds.try_emplace(line, lines.size());
+          if (fresh) lines.push_back(line);
+          cycle.push_back(it->second);
+        }
         const Id m = cycle.size(), split = (m + 1) / 2;
-        const Id a = intern(intern, cycle.data(), split, nodes[cycle[split % m]].point);
+        const Id a = intern(intern, cycle.data(), split, point(cycle[split % m]));
         const Id b = m == 1 ? none :
-          intern(intern, cycle.data() + split, m - split, nodes[cycle.front()].point);
+          intern(intern, cycle.data() + split, m - split, point(cycle.front()));
         roots.push_back({a, b});
       }
-      paths = dag.size();
-      traces = roots.size();
-      List order(traces);
+      paths += dag.size();
+      List order(roots.size());
       std::iota(order.begin(), order.end(), Id(0));
-      peak = originalPeak = linearize(dag, roots, order, program);
-      std::vector<Step> alternate;
-      const Id grouped = linearize(dag, roots, cluster(dag, roots), alternate);
-      if (grouped < peak)
+      const Id original = linearize(dag, roots, order, steps);
+      Id best = original;
+      for (Id length : {3, 2})
       {
-        peak = grouped;
-        program.swap(alternate);
+        if (std::none_of(dag.begin(), dag.end(), [=](const Path& p) { return p.length == length; }))
+          continue;
+        std::vector<Step> alternate;
+        const Id grouped = linearize(dag, roots, cluster(dag, roots, length), alternate);
+        if (grouped < best)
+        {
+          best = grouped;
+          steps.swap(alternate);
+        }
       }
+      for (auto& step : steps)
+        if (step.kind == Step::currentLoop) step.a = cycles[selected[step.out]].front();
+      originalPeak = std::max(originalPeak, original);
+      peak = std::max(peak, best);
     }
 
     static Id linearize(const std::vector<Path>& dag, const std::vector<Ends>& roots,
@@ -178,7 +241,11 @@ namespace Hadron
       List uses(dag.size()), slot(dag.size(), none), free;
       for (const auto& p : dag)
         if (p.length > 1) { ++uses[p.a]; ++uses[p.b]; }
-      for (auto [a, b] : roots) { ++uses[a]; if (b != none) ++uses[b]; }
+      for (auto [a, b] : roots)
+      {
+        if (a != none) ++uses[a];
+        if (b != none) ++uses[b];
+      }
       const auto release = [&](Id p) {
         if (--uses[p] == 0) free.push_back(slot[p]);
       };
@@ -195,6 +262,11 @@ namespace Hadron
       for (Id i : order)
       {
         const auto [a, b] = roots[i];
+        if (a == none)
+        {
+          steps.push_back({Step::currentLoop, i, none, none});
+          continue;
+        }
         const Id left = emit(emit, a);
         const Id right = b == none ? none : emit(emit, b);
         steps.push_back({b == none ? Step::diagonal : Step::close, i, left, right});
@@ -207,40 +279,158 @@ namespace Hadron
     }
 
   public:
-    explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map) { schedule(collect(map)); }
+    explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map, bool zeroUnsmeared = false, int average = 0)
+      : PfaffianMesonBatch(map.corrs, map.header, zeroUnsmeared, average) {}
+
+    PfaffianMesonBatch(std::span<const PfaffianCorrelator> corrs, const CorrPfaffianHeader& header,
+                       bool zeroUnsmeared, int average) : averageExtent(average)
+    {
+      if (average < 0) throw std::invalid_argument("Invalid averaging extent");
+      const auto cycles = collect(corrs, header, zeroUnsmeared);
+      traces = cycles.size();
+      // Only tabulate traces used by a fully translatable product. Other
+      // one-point factors may have data at the requested times only.
+      std::vector<bool> needed(traces);
+      localPoint.resize(traces);
+      translate.resize(products.size());
+      if (averageExtent)
+      {
+        for (Id i = 0; i < traces; ++i)
+        {
+          const auto& cycle = cycles[i];
+          const int point = nodes[cycle.front()].point;
+          if (std::all_of(cycle.begin(), cycle.end(), [&](Id j) { return nodes[j].point == point; }))
+            localPoint[i] = point;
+        }
+        for (Id i = 0; i < products.size(); ++i)
+        {
+          const auto& ids = products[i];
+          if (std::all_of(ids.begin(), ids.end(), [&](Id id) { return localPoint[id] != 0; }))
+          {
+            translate[i] = true;
+            for (Id id : ids) needed[id] = true;
+          }
+        }
+      }
+      List local, dynamic;
+      for (Id i = 0; i < traces; ++i)
+      {
+        if (!needed[i]) localPoint[i] = 0;
+        auto& ids = needed[i] ? local : dynamic;
+        localIndex.push_back(ids.size());
+        ids.push_back(i);
+      }
+      if (local.empty()) averageExtent = 0;
+      schedule(cycles, dynamic, program);
+      schedule(cycles, local, localProgram);
+      localTracesInBatch = local.size();
+    }
     Id peakMatrices() const { return peak; }
     Id originalPeakMatrices() const { return originalPeak; }
     Id pathCount() const { return paths; }
+    Id tabulatedTraceCount() const { return localTracesInBatch; }
+    Id translatedProductCount() const { return std::count(translate.begin(), translate.end(), true); }
     Id traceCount() const { return traces; }
     Id productCount() const { return products.size(); }
     Id perKeyTraces() const { return localTraces; }
     Id perKeyProducts() const { return localProducts; }
 
+    // Only products composed entirely of one-point traces are translated.
+    // Each trace in such a product uses the SAME source shift. Keep the
+    // table local to this configuration and reuse it across sample times.
+    template<class Data>
+    std::vector<std::vector<Complex>> evaluateWindow(const std::vector<Times>& window, Data& data,
+                                                     Id matrixBytes = 64u << 20) const
+    {
+      std::vector<std::vector<Complex>> result, table;
+      for (const auto& times : window)
+      {
+        for (const auto& node : nodes)
+          if (node.point > times.size() || times[node.point] < 0 ||
+              (averageExtent && times[node.point] >= averageExtent))
+            throw std::invalid_argument("Invalid Pfaffian meson time");
+        if (averageExtent && table.empty())
+          for (int t = 0; t < averageExtent; ++t)
+          {
+            Times same = times;
+            for (int i = 1; i <= same.size(); ++i) same[i] = t;
+            table.push_back(execute(localProgram, localTracesInBatch, same, data, matrixBytes));
+          }
+        const auto dynamic = execute(program, traces - localTracesInBatch, times, data, matrixBytes);
+        std::vector<Complex> terms(products.size());
+        for (Id i = 0; i < products.size(); ++i)
+        {
+          const int count = averageExtent && translate[i] ? averageExtent : 1;
+          for (int shift = 0; shift < count; ++shift)
+          {
+            Complex value = 1.;
+            for (Id id : products[i])
+            {
+              const Id p = localPoint[id], j = localIndex[id];
+              if (!p) value *= dynamic[j];
+              else value *= table[(Id(times[p]) + shift) % averageExtent][j];
+            }
+            terms[i] += value;
+          }
+          terms[i] /= double(count);
+        }
+        auto& sums = result.emplace_back(rows.size());
+        for (Id i = 0; i < rows.size(); ++i)
+          for (const auto& [id, weight] : rows[i]) sums[i] += weight * terms[id];
+      }
+      return result;
+    }
+
     template<class Data>
     std::vector<Complex> evaluate(const Times& times, Data& data, Id matrixBytes = 64u << 20) const
+    {
+      auto result = evaluateWindow({times}, data, matrixBytes);
+      return std::move(result.front());
+    }
+
+  private:
+    template<class Data>
+    std::vector<Complex> execute(const std::vector<Step>& steps, Id count, const Times& times,
+                                 Data& data, Id matrixBytes) const
     {
       const int n = data.dimension();
       if (n < 1 || n > std::numeric_limits<int>::max() / n)
         throw std::invalid_argument("Invalid Pfaffian meson dimension");
       const Id volume = Id(n) * n;
       if (peak > matrixBytes / sizeof(Complex) / volume)
-        throw std::length_error("Shared Pfaffian matrix budget exceeded. Use per-key evaluation.");
-      for (const auto& node : nodes)
-        if (node.point > times.size()) throw std::invalid_argument("Missing Pfaffian meson time");
-
+        throw std::length_error("Pfaffian matrix budget exceeded for this meson schedule");
+      if (!count) return {};
       std::vector<Tensor> buffer(peak);
-      std::vector<Complex> values(traces);
-      for (const auto& [kind, out, a, b] : program)
+      std::vector<Complex> values(count);
+      for (const auto& [kind, out, a, b] : steps)
       {
         if (kind == Step::elementalLine)
         {
-          const auto& node = nodes[a];
+          const auto [first, current] = lines[a];
+          const auto& node = nodes[first];
           const int t = times[node.point];
           const auto& m = data.elemental(node.vertex, t);
-          const auto& line = data.propagator(node.flavor, t, times[b]);
-          if (m.size() != volume || line.size() != volume)
-            throw std::invalid_argument("Invalid meson or perambulator shape");
-          pfaffian_detail::multiply(m, line, buffer[out], n);
+          const auto multiplyLine = [&](const Tensor& line) {
+            if (m.size() != volume || line.size() != volume)
+              throw std::invalid_argument("Invalid meson or perambulator shape");
+            pfaffian_detail::multiply(m, line, buffer[out], n);
+          };
+          if (current == none)
+            multiplyLine(data.propagator(node.flavor, t, times[b]));
+          else
+          {
+            const auto& j = nodes[current];
+            if constexpr (requires { data.generalized(j.vertex, node.flavor, t, t, t); })
+              multiplyLine(data.generalized(j.vertex, node.flavor, t, times[j.point], times[b]));
+            else throw std::invalid_argument("Missing generalized propagator provider");
+          }
+        }
+        else if (kind == Step::currentLoop)
+        {
+          const auto& j = nodes[a];
+          if constexpr (requires { data.currentLoop(j.vertex, j.flavor, times[j.point]); })
+            values[out] = data.currentLoop(j.vertex, j.flavor, times[j.point]);
+          else throw std::invalid_argument("Missing disconnected current provider");
         }
         else if (kind == Step::multiply)
           pfaffian_detail::multiply(buffer[a], buffer[b], buffer[out], n);
@@ -251,13 +441,7 @@ namespace Hadron
             for (int j = 0; j < n; ++j)
               values[out] += buffer[a][i*n+j] * buffer[b][j*n+i];
       }
-      std::vector<Complex> terms(products.size(), 1.);
-      for (Id i = 0; i < products.size(); ++i)
-        for (Id id : products[i]) terms[i] *= values[id];
-      std::vector<Complex> result(rows.size());
-      for (Id i = 0; i < rows.size(); ++i)
-        for (const auto& [id, weight] : rows[i]) result[i] += weight * terms[id];
-      return result;
+      return values;
     }
   };
 }
