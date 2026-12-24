@@ -12,6 +12,7 @@ namespace Hadron
   class PfaffianSum
   {
     friend class PfaffianMesonBatch;
+    friend class PfaffianMesonEndpoints;
     using Complex = std::complex<double>;
     using Tensor = PfaffianBlocks::Tensor;
     using Times = Datalib::Model::Array1dO<int>;

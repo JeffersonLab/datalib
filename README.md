@@ -133,6 +133,28 @@ matrices only, default 64 MiB. Exceeding it throws `std::length_error`
 before tensor lookup. Inputs, metadata, scalar tables and library workspace
 are additional. Use smaller batches or the per-key evaluator if needed.
 
+### Numerical v3 endpoint factorization
+
+For a common window of pure mesons, construct
+`Hadron::PfaffianMesonBatch batch(map, zeroUnsmeared, averageExtent, true)`
+and call `batch.evaluateWindow(times, data)`. The last argument enables
+[endpoint contractions](include/datalib/superb/pfaffian_meson_endpoints.h).
+The planner enumerates partial matches once per distinct endpoint. It
+sums fully closed terms as scalars and one-open-pair terms as matrices.
+Multi-pair states keep their joint weights. External flavor tests use
+the original labels, with a minus sign per completed fermion loop.
+Two or three points are supported with one to three mesons per point
+and six in total. Any unsmeared current must occupy its own point.
+
+For a single connected insertion between fixed endpoints, the scheduler
+contracts the other matrices once and takes a bilinear trace with each
+generalized propagator before releasing the fixed result. Use
+`endpointStats()` and `currentTraceCount()` for the planning counts.
+`peakMatrices() + endpointMatrixBound()` gives a conservative bound on
+the dense path and projection buffers charged to the matrix byte budget.
+The endpoint mode uses separate scalar tables, as well as the caller's
+input tensors and any backend workspaces.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested
