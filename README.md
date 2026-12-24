@@ -155,6 +155,33 @@ the dense path and projection buffers charged to the matrix byte budget.
 The endpoint mode uses separate scalar tables, as well as the caller's
 input tensors and any backend workspaces.
 
+### Cycle recurrence on exposed meson chains
+
+For a v3 meson map, the following selects the recurrence independently
+of the original shared and endpoint plans.
+
+```cpp
+using Batch = Hadron::PfaffianMesonBatch;
+Batch batch(map.corrs, map.header, zeroUnsmeared, averageExtent,
+            Batch::Strategy::recurrence);
+auto values = batch.evaluateWindow(times, data);
+```
+
+The recurrence memoizes oriented cycle covers of the unconnected slots
+by subset for each layout. It multiplies by −1 for each cycle closed.
+Paths with identical physical operators share a sparse table of joint
+original-flavor weights. The wiring fixes the required last signature
+once the other endpoints have been labeled. For two chains with the
+same spectator, a local two-step path can enter a common matrix sum
+when every entry of the table agrees up to one overall sign.
+
+`endpointStats()` reports the subset, cover, path and contribution counts.
+In recurrence mode `joins` counts nonzero contributions after flavor
+summation. `pairPaths` counts ordered local paths that feed `pairSums`
+projected matrices. Matrix scratch includes those projections. The
+six-meson limit still applies, and the planner materializes the small
+sets of covers. Their count can grow factorially with additional slots.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested

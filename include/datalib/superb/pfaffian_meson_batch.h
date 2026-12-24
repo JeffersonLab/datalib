@@ -158,7 +158,7 @@ namespace Hadron
       return order;
     }
 
-    void schedule(const std::vector<List>& cycles, const List& selected, std::vector<Step>& steps, bool cut = false)
+    void schedule(const std::vector<List>& cycles, const List& selected, std::vector<Step>& steps, bool cut, bool recurrence)
     {
       std::map<Ends, Id> lineIds;
       std::map<List, Id> pathIds;
@@ -240,6 +240,15 @@ namespace Hadron
           if (fresh) lines.push_back(line);
           cycle.push_back(it->second);
         }
+        // Keep two projected operators in opposite halves of a four-cycle.
+        // This avoids constructing a distinct projected-projected product
+        // for each pair of spectator choices.
+        if (recurrence && cycle.size() == 4)
+        {
+          const auto composite = [&](Id i) { return !formulas[lines[cycle[i]][0]].empty(); };
+          if ((composite(0) && composite(1)) || (composite(2) && composite(3)))
+            std::rotate(cycle.begin(), cycle.begin()+1, cycle.end());
+        }
         const Id m = cycle.size(), split = (m + 1) / 2;
         const Id a = intern(intern, cycle.data(), split, point(cycle[split % m]));
         const Id b = m == 1 ? none :
@@ -260,6 +269,28 @@ namespace Hadron
         if (grouped < best)
         {
           best = grouped;
+          steps.swap(alternate);
+        }
+      }
+      if (recurrence && !cut)
+      {
+        // Process long paths together, then shorter ones. Within each
+        // length, close a connected component before opening another.
+        List grouped;
+        for (Id n : {3, 2, 1, 0})
+        {
+          auto subset = roots;
+          const auto length = [&](Id i) { return roots[i][0] == none ? 0 : dag[roots[i][0]].length; };
+          for (Id i = 0; i < roots.size(); ++i)
+            if (length(i) != n) subset[i] = {none, none};
+          for (Id i : cluster(dag, subset, n))
+            if (length(i) == n) grouped.push_back(i);
+        }
+        std::vector<Step> alternate;
+        const Id high = linearize(dag, roots, grouped, alternate);
+        if (high < best)
+        {
+          best = high;
           steps.swap(alternate);
         }
       }
@@ -341,18 +372,26 @@ namespace Hadron
     }
 
   public:
+    enum class Strategy { shared, endpoints, recurrence };
+
     explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map, bool zeroUnsmeared = false,
                                  int average = 0, bool factorEndpoints = false)
       : PfaffianMesonBatch(map.corrs, map.header, zeroUnsmeared, average, factorEndpoints) {}
 
     PfaffianMesonBatch(std::span<const PfaffianCorrelator> corrs, const CorrPfaffianHeader& header,
-                       bool zeroUnsmeared, int average, bool factorEndpoints = false) : averageExtent(average)
+                       bool zeroUnsmeared, int average, bool factorEndpoints = false)
+      : PfaffianMesonBatch(corrs, header, zeroUnsmeared, average,
+                          factorEndpoints ? Strategy::endpoints : Strategy::shared) {}
+
+    PfaffianMesonBatch(std::span<const PfaffianCorrelator> corrs, const CorrPfaffianHeader& header,
+                       bool zeroUnsmeared, int average, Strategy strategy) : averageExtent(average)
     {
       if (average < 0) throw std::invalid_argument("Invalid averaging extent");
       std::vector<List> cycles;
+      const bool factorEndpoints = strategy != Strategy::shared;
       if (factorEndpoints)
       {
-        Endpoints plan(corrs, header, zeroUnsmeared);
+        Endpoints plan(corrs, header, zeroUnsmeared, strategy == Strategy::recurrence);
         nodes = std::move(plan.nodes);
         formulas = std::move(plan.formulas);
         products = std::move(plan.products);
@@ -407,8 +446,8 @@ namespace Hadron
           return std::count_if(cycle.begin(), cycle.end(), [&](Id i) { return nodes[i].point == 2; })
                  <= (cycle.size() > 1 ? 1 : 0);
         });
-      schedule(cycles, dynamic, program, cut);
-      schedule(cycles, local, localProgram);
+      schedule(cycles, dynamic, program, cut, strategy == Strategy::recurrence);
+      schedule(cycles, local, localProgram, false, strategy == Strategy::recurrence);
       localTracesInBatch = local.size();
     }
     const auto& endpointStats() const { return stats; }

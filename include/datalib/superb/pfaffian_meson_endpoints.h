@@ -3,6 +3,7 @@
 #include <datalib/superb/pfaffian_sum.h>
 #include <set>
 #include <span>
+#include <tuple>
 
 namespace Hadron
 {
@@ -44,6 +45,8 @@ namespace Hadron
     {
       Id points = 0, factors = 0, scalarSums = 0, matrixSums = 0;
       Id partials = 0, joins = 0, residuals = 0;
+      Id subsets = 0, covers = 0, candidates = 0, flavorMatches = 0;
+      Id pairSums = 0, pairPaths = 0;
     } stats;
 
     const CorrPfaffianHeader& header;
@@ -315,8 +318,244 @@ namespace Hadron
       select(select, 0);
     }
 
+    // Group identical physical chains across flavor assignments. The
+    // signature is permuted WITH the paths and the coefficient belongs
+    // to the entire tuple. Equal paths keep separate numbered slots.
+    using FlavorTable = std::map<Flavors, Coefficient>;
+    using Bundles = std::map<std::pair<Cycles, Cycles>, FlavorTable>;
+    std::map<const Boundary*, Bundles> bundles;
+
+    // With three mesons and two exposed chains the only nontrivial
+    // path has length two. Hold its spectator fixed. Fold paths into
+    // one matrix only when their ENTIRE flavor tables agree up to sign.
+    // Even a singleton can expose a reusable M_a P_tt M_b at fixed t.
+    using SignedPaths = std::vector<std::pair<List, int>>;
+    std::map<SignedPaths, Id> projected;
+
+    void projectPairs(Bundles& grouped)
+    {
+      using Weights = std::vector<std::tuple<Flavors, double, double>>;
+      std::map<std::pair<List, Weights>, SignedPaths> sums;
+      for (auto it = grouped.begin(); it != grouped.end(); )
+      {
+        const auto& [paths, local] = it->first;
+        if (paths.size() != 2 || paths.back().size() != 2)
+        {
+          ++it;
+          continue;
+        }
+        // All three occurrences belong to these two chains.
+        if (!local.empty() || paths.front().size() != 1)
+          throw std::logic_error("Unexpected local loop in two-chain projection");
+        Weights table;
+        int sign = 1;
+        for (const auto& [labels, coeff] : it->second)
+        {
+          const auto w = coeff.value();
+          if (w == Complex{}) continue;
+          if (table.empty() && (w.real() < 0 || (w.real() == 0 && w.imag() < 0))) sign = -1;
+          table.emplace_back(labels, sign*w.real(), sign*w.imag());
+        }
+        if (!table.empty()) sums[{paths.front(), std::move(table)}].emplace_back(paths.back(), sign);
+        it = grouped.erase(it);
+      }
+      for (auto& [key, sum] : sums)
+      {
+        const auto& [spectator, table] = key;
+        const int sign = sum.front().second;
+        for (auto& term : sum) term.second *= sign;
+        auto [it, fresh] = projected.try_emplace(sum, nodes.size());
+        if (fresh)
+        {
+          const Id last = sum.front().first.back();
+          nodes.push_back(nodes[last]);
+          auto& formula = formulas.emplace_back();
+          for (const auto& [path, phase] : sum)
+            formula.push_back({double(phase), path, {}});
+          stats.pairPaths += sum.size();
+          ++stats.pairSums;
+          ++stats.matrixSums;
+        }
+        auto& result = grouped[{{spectator, {it->second}}, {}}];
+        for (const auto& [labels, re, im] : table)
+          result[labels] += Complex(sign*re, sign*im);
+      }
+    }
+
+    const Bundles& group(const Boundary* boundary)
+    {
+      auto [pos, fresh] = bundles.try_emplace(boundary);
+      if (!fresh) return pos->second;
+      for (const auto& [signature, states] : *boundary)
+        for (const auto& state : states)
+        {
+          std::vector<std::pair<List, Ends>> ordered;
+          for (Id i = 0; i < signature.size(); ++i)
+            ordered.emplace_back(state.paths[i], signature[i]);
+          std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a.first.size() != b.first.size()) return a.first.size() < b.first.size();
+            return a < b;
+          });
+          Cycles paths;
+          Flavors labels;
+          for (const auto& [path, ends] : ordered)
+          {
+            paths.push_back(path);
+            labels.push_back(ends);
+          }
+          pos->second[{paths, state.loops}][labels] += state.weight;
+        }
+      projectPairs(pos->second);
+      return pos->second;
+    }
+
+    // C(S) = -sum_{c through min(S)} c * C(S minus c), C({}) = 1.
+    // A cycle is oriented, and two adjacent slots must be at different
+    // endpoints. Memoize the residual covers for each endpoint layout.
+    // The original flavor constraints are imposed on the complete wiring.
+    struct Cover
+    {
+      Cycles cycles;
+      std::array<Id, 6> next{};
+      int sign = 1;
+    };
+    using Covers = std::vector<Cover>;
+    std::map<List, Covers> layouts;
+
+    const Covers& covers(const List& point)
+    {
+      auto [pos, fresh] = layouts.try_emplace(point);
+      if (!fresh) return pos->second;
+      std::array<Covers, 64> cache;
+      std::array<bool, 64> ready{};
+      cache[0].emplace_back();
+      ready[0] = true;
+      const auto solve = [&](auto&& self, unsigned mask) -> const Covers& {
+        if (ready[mask]) return cache[mask];
+        ready[mask] = true;
+        ++stats.subsets;
+        const Id first = std::countr_zero(mask);
+        List cycle{first};
+        const auto walk = [&](auto&& extend, unsigned left) -> void {
+          const Id last = cycle.back();
+          if (point[last] != point[first])
+            for (const auto& tail : self(self, left))
+            {
+              auto& cover = cache[mask].emplace_back(tail);
+              cover.sign = -cover.sign;
+              cover.cycles.push_back(cycle);
+              for (Id i = 0; i < cycle.size(); ++i)
+                cover.next[cycle[i]] = cycle[(i+1) % cycle.size()];
+            }
+          for (unsigned bits = left; bits; bits &= bits-1)
+          {
+            const Id j = std::countr_zero(bits);
+            if (point[last] == point[j]) continue;
+            cycle.push_back(j);
+            extend(extend, left ^ (1u << j));
+            cycle.pop_back();
+          }
+        };
+        walk(walk, mask ^ (1u << first));
+        return cache[mask];
+      };
+      const unsigned all = (1u << point.size()) - 1;
+      solve(solve, all);
+      pos->second = std::move(cache[all]);
+      stats.covers += pos->second.size();
+      return pos->second;
+    }
+
+    // Once all but the last endpoint are labeled, the wiring determines
+    // every bar and quark on that endpoint. Look up its JOINT weight.
+    // No Cartesian expansion over its labels is needed.
+    Complex contractFlavors(const Cover& cover, const std::vector<const FlavorTable*>& tables,
+                            Id count)
+    {
+      const Id split = count - tables.back()->begin()->first.size();
+      std::array<Ends, 6> labels;
+      Flavors required(count - split);
+      Coefficient sum;
+      const auto assign = [&](auto&& self, Id p, Id offset, Complex weight) -> void {
+        if (p+1 < tables.size())
+        {
+          for (const auto& [f, w] : *tables[p])
+          {
+            std::copy(f.begin(), f.end(), labels.begin() + offset);
+            self(self, p+1, offset + f.size(), weight * w.value());
+          }
+          return;
+        }
+        for (Id i = 0; i < count; ++i)
+        {
+          const Id j = cover.next[i];
+          if (i >= split) required[i-split].second = labels[j].first;
+          else if (j >= split) required[j-split].first = labels[i].second;
+          else if (labels[i].second != labels[j].first) return;
+        }
+        const auto it = tables.back()->find(required);
+        if (it == tables.back()->end()) return;
+        ++stats.flavorMatches;
+        sum += weight * it->second.value();
+      };
+      assign(assign, 0, 0, double(cover.sign));
+      return sum.value();
+    }
+
+    void recur(const std::vector<const Boundary*>& ends, std::map<List,Coefficient>& row)
+    {
+      List point;
+      std::vector<const List*> paths, loops;
+      std::vector<const FlavorTable*> tables;
+      const auto select = [&](auto&& self, Id p) -> void {
+        if (p < ends.size())
+        {
+          for (const auto& [shape, weights] : group(ends[p]))
+          {
+            const Id before = paths.size(), closed = loops.size();
+            const auto& [open, local] = shape;
+            if (ends.size() == 2 && p == 1 && before != open.size()) continue;
+            for (const auto& path : open) paths.push_back(&path);
+            for (const auto& loop : local) loops.push_back(&loop);
+            point.resize(paths.size(), p);
+            tables.push_back(&weights);
+            self(self, p+1);
+            tables.pop_back();
+            point.resize(before);
+            paths.resize(before);
+            loops.resize(closed);
+          }
+          return;
+        }
+        for (const auto& cover : covers(point))
+        {
+          ++stats.candidates;
+          const auto weight = contractFlavors(cover, tables, paths.size());
+          if (weight == Complex{}) continue;
+          ++stats.joins;
+          if (paths.size() > ends.size()) ++stats.residuals;
+          List key;
+          const auto trace = [&](const List& cycle) {
+            const auto [it,fresh] = traceIds.try_emplace(cycle, traces.size());
+            if (fresh) traces.push_back(cycle);
+            key.push_back(it->second);
+          };
+          for (const auto* loop : loops) trace(*loop);
+          for (const auto& wire : cover.cycles)
+          {
+            List cycle;
+            for (Id j : wire) cycle.insert(cycle.end(), paths[j]->begin(), paths[j]->end());
+            trace(canonical(std::move(cycle)));
+          }
+          std::sort(key.begin(), key.end());
+          row[std::move(key)] += weight;
+        }
+      };
+      select(select, 0);
+    }
+
     PfaffianMesonEndpoints(std::span<const PfaffianCorrelator> corrs,
-                           const CorrPfaffianHeader& h, bool zero)
+                           const CorrPfaffianHeader& h, bool zero, bool recurrence)
       : header(h), zeroLoops(zero)
     {
       if (h.version != CorrPfaffianEndpointVersion)
@@ -345,7 +584,8 @@ namespace Hadron
         }
         if (maxOrder > 6) throw std::invalid_argument("Expected up to six mesons");
         std::map<List,Coefficient> coefficients;
-        join(ends, coefficients);
+        if (recurrence) recur(ends, coefficients);
+        else join(ends, coefficients);
         std::set<Id> used;
         auto& row = rows.emplace_back();
         for (const auto& [key,coeff] : coefficients)
