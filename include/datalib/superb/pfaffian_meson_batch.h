@@ -173,7 +173,15 @@ namespace Hadron
         key.push_back(end);
         if (auto it = pathIds.find(key); it != pathIds.end()) return it->second;
         Path op{length, *first, end};
-        if (length > 1)
+        // In each alternating triple build the sink-to-source pair first.
+        // Thus A(BC) and (AB)C can reuse the same two-step matrices.
+        if (stats.exteriorTensors && length == 3 && point(first[0]) == 2 &&
+            point(first[1]) == 1 && point(first[2]) == 2 && end == 1)
+        {
+          op.a = self(self, first, 1, point(first[1]));
+          op.b = self(self, first+1, 2, end);
+        }
+        else if (length > 1)
         {
           op.a = self(self, first, length - 1, point(first[length-1]));
           op.b = self(self, first + length - 1, 1, end);
@@ -247,6 +255,11 @@ namespace Hadron
         {
           const auto composite = [&](Id i) { return !formulas[lines[cycle[i]][0]].empty(); };
           if ((composite(0) && composite(1)) || (composite(2) && composite(3)))
+            std::rotate(cycle.begin(), cycle.begin()+1, cycle.end());
+          // Plain four-cycles build the opposite orientation. This lets
+          // the six-cycle stage release its two-step matrices earlier.
+          else if (stats.exteriorTensors && !composite(0) && !composite(1) &&
+                   !composite(2) && !composite(3))
             std::rotate(cycle.begin(), cycle.begin()+1, cycle.end());
         }
         const Id m = cycle.size(), split = (m + 1) / 2;
@@ -372,7 +385,7 @@ namespace Hadron
     }
 
   public:
-    enum class Strategy { shared, endpoints, recurrence };
+    enum class Strategy { shared, endpoints, recurrence, antisymmetric };
 
     explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map, bool zeroUnsmeared = false,
                                  int average = 0, bool factorEndpoints = false)
@@ -389,9 +402,11 @@ namespace Hadron
       if (average < 0) throw std::invalid_argument("Invalid averaging extent");
       std::vector<List> cycles;
       const bool factorEndpoints = strategy != Strategy::shared;
+      const bool exterior = strategy == Strategy::antisymmetric;
+      const bool recurrent = strategy == Strategy::recurrence || exterior;
       if (factorEndpoints)
       {
-        Endpoints plan(corrs, header, zeroUnsmeared, strategy == Strategy::recurrence);
+        Endpoints plan(corrs, header, zeroUnsmeared, recurrent, exterior);
         nodes = std::move(plan.nodes);
         formulas = std::move(plan.formulas);
         products = std::move(plan.products);
@@ -402,6 +417,39 @@ namespace Hadron
         stats = plan.stats;
       }
       else cycles = collect(corrs, header, zeroUnsmeared);
+      // Cutting an alternating six-cycle into two length-three arcs gives
+      // three choices up to swapping halves. Weight each arc by its cost
+      // divided by the number of closures that could reuse it.
+      if (stats.exteriorTensors)
+      {
+        using Arc = std::array<Id, 3>;
+        const auto arc = [](const List& c, Id i) {
+          return Arc{c[i], c[(i+1)%6], c[(i+2)%6]};
+        };
+        std::map<Arc, Id> frequency;
+        std::vector<List*> alternating;
+        for (auto& c : cycles)
+        {
+          if (c.size() != 6) continue;
+          Id i = 0;
+          while (i < 6 && nodes[c[i]].point == int(1+i%2)) ++i;
+          if (i < 6) continue;
+          alternating.push_back(&c);
+          for (i = 0; i < 6; ++i) ++frequency[arc(c,i)];
+        }
+        for (auto* p : alternating)
+        {
+          auto& c = *p;
+          double best = std::numeric_limits<double>::infinity();
+          Id offset = 0;
+          for (Id i = 0; i < 3; ++i)
+          {
+            const double cost = 1. / frequency.at(arc(c,i)) + 1. / frequency.at(arc(c,i+3));
+            if (cost < best) { best = cost; offset = i; }
+          }
+          std::rotate(c.begin(), c.begin() + offset, c.end());
+        }
+      }
       traces = cycles.size();
       // Only tabulate traces used by a fully translatable product. Other
       // one-point factors may have data at the requested times only.
@@ -446,8 +494,8 @@ namespace Hadron
           return std::count_if(cycle.begin(), cycle.end(), [&](Id i) { return nodes[i].point == 2; })
                  <= (cycle.size() > 1 ? 1 : 0);
         });
-      schedule(cycles, dynamic, program, cut, strategy == Strategy::recurrence);
-      schedule(cycles, local, localProgram, false, strategy == Strategy::recurrence);
+      schedule(cycles, dynamic, program, cut, recurrent);
+      schedule(cycles, local, localProgram, false, recurrent);
       localTracesInBatch = local.size();
     }
     const auto& endpointStats() const { return stats; }

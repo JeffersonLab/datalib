@@ -182,6 +182,18 @@ projected matrices. Matrix scratch includes those projections. The
 six-meson limit still applies, and the planner materializes the small
 sets of covers. Their count can grow factorially with additional slots.
 
+Select `Batch::Strategy::antisymmetric` in the same constructor for an
+alternative treatment of the three open pairs at each end of a two-point
+function. It compiles each source once into signed triples of matrix
+identifiers, a wiring permutation and joint original-flavor weights.
+All other sectors still use the recurrence. The batch chooses cuts of
+alternating six-cycles using the frequency of both three-step paths.
+`endpointStats()` counts distinct source tensors, signed terms, retained
+entries, tuple pairs and nonzero products in the five `exterior*` fields.
+The last argument of `evaluateWindow` limits matrix workspace in bytes.
+The bound covers path buffers and projections. Input caches, planning
+storage, scalar results and library allocations also contribute to RSS.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested

@@ -47,6 +47,8 @@ namespace Hadron
       Id partials = 0, joins = 0, residuals = 0;
       Id subsets = 0, covers = 0, candidates = 0, flavorMatches = 0;
       Id pairSums = 0, pairPaths = 0;
+      Id exteriorTensors = 0, exteriorTerms = 0, exteriorEntries = 0;
+      Id exteriorPairs = 0, exteriorProducts = 0;
     } stats;
 
     const CorrPfaffianHeader& header;
@@ -502,7 +504,116 @@ namespace Hadron
       return sum.value();
     }
 
-    void recur(const std::vector<const Boundary*>& ends, std::map<List,Coefficient>& row)
+    // Antisymmetrize both triples of open source indices. A term stores
+    // B_i[a_i,b_{pi(i)}] for i=0,1,2 as three matrix IDs and a permutation.
+    // The six spin-mode indices are never expanded into a dense tensor.
+    using Triple = std::array<Id, 3>;
+    using ExteriorKey = std::pair<Triple, Triple>; // ordered matrices, pi
+    struct Exterior
+    {
+      Id tuples = 0;
+      std::map<ExteriorKey, FlavorTable> entries;
+    };
+    std::map<const Boundary*, Exterior> exterior;
+
+    const Exterior& sourceTensor(const Boundary* source)
+    {
+      auto [it, fresh] = exterior.try_emplace(source);
+      auto& tensor = it->second;
+      if (!fresh) return tensor;
+      // sigma sends sink q to source bar, tau sends source q to sink bar.
+      // Each covers all three labeled slots even for identical matrices.
+      // The full permutation exchanges two triples, hence the extra minus.
+      constexpr Triple permutations[] = {
+        {0,1,2}, {1,2,0}, {2,0,1}, {0,2,1}, {1,0,2}, {2,1,0}};
+      for (const auto& [shape, weights] : group(source))
+      {
+        const auto& [open, local] = shape;
+        if (open.size() != 3) continue;
+        ++tensor.tuples;
+        for (Id s = 0; s < 6; ++s)
+          for (Id t = 0; t < 6; ++t)
+          {
+            const auto& sigma = permutations[s];
+            const auto& tau = permutations[t];
+            const double sign = (s < 3) == (t < 3) ? -1. : 1.;
+            Triple word, pi;
+            for (Id i = 0; i < 3; ++i)
+            {
+              word[i] = open[sigma[i]].front();
+              pi[i] = tau[sigma[i]];
+            }
+            auto& table = tensor.entries[{word, pi}];
+            Flavors exposed(3);
+            for (const auto& [labels, coeff] : weights)
+            {
+              for (Id i = 0; i < 3; ++i)
+              {
+                exposed[i].second = labels[sigma[i]].first;
+                exposed[tau[i]].first = labels[i].second;
+              }
+              table[exposed] += sign * coeff.value();
+              ++stats.exteriorTerms;
+            }
+          }
+      }
+      if (tensor.tuples) ++stats.exteriorTensors;
+      for (auto& [key, table] : tensor.entries)
+      {
+        std::erase_if(table, [](const auto& x) { return x.second.value() == Complex{}; });
+        stats.exteriorEntries += table.size();
+      }
+      return tensor;
+    }
+
+    void contractExterior(const Cycles& sink, const FlavorTable& weights,
+                          const Exterior& tensor, std::map<List,Coefficient>& row)
+    {
+      stats.exteriorPairs += tensor.tuples;
+      for (const auto& [key, table] : tensor.entries)
+      {
+        ++stats.candidates;
+        Coefficient sum;
+        for (const auto& [labels, coeff] : table)
+          if (auto it = weights.find(labels); it != weights.end())
+          {
+            ++stats.flavorMatches;
+            sum += it->second.value() * coeff.value();
+          }
+        const auto weight = sum.value();
+        if (weight == Complex{}) continue;
+        ++stats.exteriorProducts;
+        ++stats.joins;
+        ++stats.residuals;
+        // Following pi closes the three open source chains through the
+        // sink. The antisymmetrizer has already supplied all cycle signs.
+        const auto& [word, pi] = key;
+        List product;
+        unsigned left = 7;
+        while (left)
+        {
+          const Id start = std::countr_zero(left);
+          Id i = start;
+          List cycle;
+          do
+          {
+            left ^= 1u << i;
+            cycle.push_back(sink[i].front());
+            cycle.push_back(word[i]);
+            i = pi[i];
+          } while (i != start);
+          auto canonicalCycle = canonical(std::move(cycle));
+          const auto [it, fresh] = traceIds.try_emplace(canonicalCycle, traces.size());
+          if (fresh) traces.push_back(std::move(canonicalCycle));
+          product.push_back(it->second);
+        }
+        std::sort(product.begin(), product.end());
+        row[std::move(product)] += weight;
+      }
+    }
+
+    void recur(const std::vector<const Boundary*>& ends, std::map<List,Coefficient>& row,
+               bool antisymmetric)
     {
       List point;
       std::vector<const List*> paths, loops;
@@ -514,6 +625,13 @@ namespace Hadron
           {
             const Id before = paths.size(), closed = loops.size();
             const auto& [open, local] = shape;
+            // Six mesons at most, so three open pairs on each side leave
+            // only singleton chains and no local loops.
+            if (antisymmetric && ends.size() == 2 && p == 0 && open.size() == 3)
+            {
+              contractExterior(open, weights, sourceTensor(ends.back()), row);
+              continue;
+            }
             if (ends.size() == 2 && p == 1 && before != open.size()) continue;
             for (const auto& path : open) paths.push_back(&path);
             for (const auto& loop : local) loops.push_back(&loop);
@@ -555,7 +673,8 @@ namespace Hadron
     }
 
     PfaffianMesonEndpoints(std::span<const PfaffianCorrelator> corrs,
-                           const CorrPfaffianHeader& h, bool zero, bool recurrence)
+                           const CorrPfaffianHeader& h, bool zero, bool recurrence,
+                           bool antisymmetric = false)
       : header(h), zeroLoops(zero)
     {
       if (h.version != CorrPfaffianEndpointVersion)
@@ -584,7 +703,7 @@ namespace Hadron
         }
         if (maxOrder > 6) throw std::invalid_argument("Expected up to six mesons");
         std::map<List,Coefficient> coefficients;
-        if (recurrence) recur(ends, coefficients);
+        if (recurrence || antisymmetric) recur(ends, coefficients, antisymmetric);
         else join(ends, coefficients);
         std::set<Id> used;
         auto& row = rows.emplace_back();
