@@ -443,13 +443,302 @@ namespace Hadron
       return plan;
     }
 
+    // A cyclic trace of six has three cuts into triples up to exchange
+    // of the halves. Start by favouring triples common to many cuts.
+    static void cutSixes(const std::vector<List*>& sixes, bool refine)
+    {
+      if (sixes.empty()) return;
+      using Arc = std::array<Id,3>;
+      const auto arc = [](const List& c, Id i) {
+        return Arc{c[i], c[(i+1)%6], c[(i+2)%6]};
+      };
+      std::map<Arc,Id> frequency;
+      for (const auto* c : sixes)
+        for (Id i = 0; i < 6; ++i) ++frequency[arc(*c,i)];
+      const auto cost = [&](const List& c, Id i) {
+        return 1. / frequency.at(arc(c,i)) + 1. / frequency.at(arc(c,i+3));
+      };
+      if (refine)
+      {
+        // Candidates that lose every local comparison should not
+        // inflate the reuse estimate. Preserve ties and a unit prior.
+        auto votes = frequency;
+        for (auto& [key, count] : votes) count = 1;
+        for (const auto* c : sixes)
+        {
+          const auto best = std::min({cost(*c,0), cost(*c,1), cost(*c,2)});
+          for (Id i = 0; i < 3; ++i)
+            if (cost(*c,i) == best)
+            {
+              ++votes[arc(*c,i)];
+              ++votes[arc(*c,i+3)];
+            }
+        }
+        frequency.swap(votes);
+      }
+      List offsets(sixes.size());
+      for (Id j = 0; j < sixes.size(); ++j)
+      {
+        const auto& c = *sixes[j];
+        for (Id i = 1; i < 3; ++i)
+          if (cost(c,i) < cost(c,offsets[j])) offsets[j] = i;
+      }
+      if (refine)
+      {
+        // Remove each choice from the reference counts, then minimize
+        // the actual number of new triples, using popularity for ties.
+        std::map<Arc,Id> used;
+        for (Id j = 0; j < sixes.size(); ++j)
+          for (Id k : {0,3}) ++used[arc(*sixes[j],offsets[j]+k)];
+        for (int pass = 0; pass < 8; ++pass)
+        {
+          const Id before = used.size();
+          for (Id j = 0; j < sixes.size(); ++j)
+          {
+            const Id index = pass%2 ? sixes.size()-1-j : j;
+            const auto& c = *sixes[index];
+            auto& offset = offsets[index];
+            for (Id k : {0,3})
+            {
+              auto it = used.find(arc(c,offset+k));
+              if (--it->second == 0) used.erase(it);
+            }
+            const auto count = [&](Id i) {
+              auto it = used.find(arc(c,i));
+              return it == used.end() ? Id(0) : it->second;
+            };
+            const auto score = [&](Id i) {
+              const Id a = count(i), b = count(i+3);
+              return std::pair{(a == 0) + (b == 0), 1./(1+a) + 1./(1+b)};
+            };
+            offset = 0;
+            for (Id i = 1; i < 3; ++i)
+              if (score(i) < score(offset)) offset = i;
+            for (Id k : {0,3}) ++used[arc(c,offset+k)];
+          }
+          if (used.size() == before) break;
+        }
+      }
+      for (Id i = 0; i < sixes.size(); ++i)
+      {
+        auto& c = *sixes[i];
+        std::rotate(c.begin(), c.begin()+offsets[i], c.end());
+      }
+    }
+
+    // The plain four- and six-cycles use sink-first pairs. Group the
+    // six-cycles by common triples, then close each four-cycle as soon
+    // as both of its pairs are available.
+    static std::pair<List,std::map<Id,Id>> plainOrder(const std::vector<Path>& dag,
+                         const std::vector<Ends>& roots, const List& fours, const List& sixes)
+    {
+      std::vector<Ends> links;
+      for (Id i : sixes) links.push_back(roots[i]);
+      List order = cluster(dag, links, 3);
+      std::reverse(order.begin(), order.end());
+      List first(dag.size());
+      for (Id j = 0; j < order.size(); ++j)
+        for (Id t : links[order[j]])
+          for (Id p : {dag[t].a, dag[t].b})
+            if (dag[p].length == 2 && !first[p]) first[p] = j+1;
+      std::vector<List> pending(order.size()+1);
+      for (Id i : fours)
+        pending[std::max(first[roots[i][0]],first[roots[i][1]])].push_back(i);
+      List plain;
+      for (Id j = 0; j <= order.size(); ++j)
+      {
+        if (j) plain.push_back(sixes[order[j-1]]);
+        plain.insert(plain.end(), pending[j].begin(), pending[j].end());
+      }
+      // Index pairs by their first use in this part of the schedule.
+      std::map<Id,Id> rank;
+      for (Id i : plain)
+        for (Id t : roots[i])
+        {
+          Id p = t;
+          if (dag[t].length == 3) p = dag[dag[t].a].length == 2 ? dag[t].a : dag[t].b;
+          rank.try_emplace(p,rank.size());
+        }
+      return {std::move(plain), std::move(rank)};
+    }
+
   public:
-    enum class Strategy { shared, endpoints, recurrence, antisymmetric, streaming };
+    struct CrossStats
+    {
+      Id originalPaths = 0, originalPeak = 0, kept = 0, rebuilt = 0;
+    };
+
+  private:
+    CrossStats cross;
+
+    // Rewrite only alternating v3 two-point cycles. An elementary path
+    // is a node followed by the line to the other endpoint, even when
+    // their two numerical times happen to coincide.
+    void optimizeCrossTime(std::vector<List>& cycles)
+    {
+      struct PairGroup
+      {
+        std::set<Id> left, right;
+        std::vector<std::array<Id,3>> terms;
+      };
+      const auto projected = [&](Id i) { return !formulas[i].empty(); };
+      std::map<Ends,PairGroup> groups;
+      List twos, fours, sixes;
+      for (Id i = 0; i < cycles.size(); ++i)
+      {
+        const auto& c = cycles[i];
+        if (c.size() != 2 && c.size() != 4 && c.size() != 6) return;
+        for (Id j = 0; j < c.size(); ++j)
+          if (nodes[c[j]].point == nodes[c[(j+1)%c.size()]].point) return;
+        if (c.size() == 2) twos.push_back(i);
+        else if (std::none_of(c.begin(), c.end(), projected))
+          (c.size() == 4 ? fours : sixes).push_back(i);
+        else
+        {
+          if (c.size() != 4) return;
+          Id k = 0;
+          while (k < 4 && !(projected(c[k]) && projected(c[(k+1)%4]))) ++k;
+          if (k == 4 || projected(c[(k+2)%4]) || projected(c[(k+3)%4])) return;
+          const Id a = c[k], b = c[(k+1)%4];
+          auto& g = groups[{c[(k+2)%4], c[(k+3)%4]}];
+          g.left.insert(a);
+          g.right.insert(b);
+          g.terms.push_back({i,a,b});
+        }
+      }
+
+      if (groups.empty() && sixes.empty()) return;
+      std::vector<List*> sixCycles;
+      for (Id i : sixes) sixCycles.push_back(&cycles[i]);
+      cutSixes(sixCycles, true);
+
+      std::vector<Path> dag;
+      std::vector<Ends> roots(cycles.size());
+      std::map<Ends,Id> joins;
+      List leaf(nodes.size(), none);
+      for (Id i = 0; i < lines.size(); ++i)
+      {
+        const Id id = lines[i][0];
+        leaf[id] = dag.size();
+        dag.push_back({1, i, Id(3-nodes[id].point)});
+      }
+      const auto join = [&](Id a, Id b) {
+        auto [it, fresh] = joins.try_emplace(Ends{a,b}, dag.size());
+        if (fresh) dag.push_back({dag[a].length + dag[b].length, a, b});
+        return it->second;
+      };
+      const auto pair = [&](Id a, Id b) { return join(leaf[a], leaf[b]); };
+      for (Id i : twos) roots[i] = {leaf[cycles[i][0]], leaf[cycles[i][1]]};
+      for (Id i : fours)
+      {
+        const auto& c = cycles[i];
+        const Id k = nodes[c[0]].point == 1 ? 0 : 1;
+        roots[i] = {pair(c[k],c[k+1]), pair(c[k+2],c[(k+3)%4])};
+      }
+      for (Id i : sixes)
+      {
+        const auto& c = cycles[i];
+        const auto triple = [&](Id k) {
+          const Id a = c[k], b = c[k+1], d = c[k+2];
+          return nodes[a].point == 1 ? join(pair(a,b),leaf[d]) : join(leaf[a],pair(b,d));
+        };
+        roots[i] = {triple(0),triple(3)};
+      }
+      const auto [plain, rank] = plainOrder(dag, roots, fours, sixes);
+
+      // tr(A B C D) = tr(((C D) A) B) = tr((B (C D)) A).
+      // For each ordered plain pair, extend it on the side with fewer
+      // distinct projected neighbours. Close every use of a triple
+      // before building the next one.
+      std::map<Id,List> projectedGroups;
+      std::vector<Ends> shared;
+      for (const auto& [cd, group] : groups)
+      {
+        const Id p = pair(cd[0],cd[1]);
+        auto& block = projectedGroups[p];
+        for (auto [i,a,b] : group.terms)
+        {
+          roots[i] = group.left.size() <= group.right.size()
+                   ? Ends{join(p,leaf[a]), leaf[b]} : Ends{join(leaf[b],p), leaf[a]};
+          block.push_back(i);
+        }
+        std::sort(block.begin(), block.end(), [&](Id a, Id b) { return roots[a] < roots[b]; });
+        if (rank.contains(p)) shared.push_back({rank.at(p),p});
+      }
+      std::sort(shared.begin(),shared.end());
+
+      // Reusing a pair across the boundary extends its lifetime. Keep
+      // the earliest consumers first. Rebuild the other pairs when
+      // needed so that matrix storage stays within the streaming bound.
+      const Id limit = peak;
+      const auto tryPlan = [&](Id keep) {
+        auto trial = dag;
+        auto sequence = twos;
+        for (const auto& [p, block] : projectedGroups)
+          if (!rank.contains(p)) sequence.insert(sequence.end(), block.begin(), block.end());
+        // Process pairs that will be rebuilt first. Within each part,
+        // group by the second node to release projected lines early.
+        List indices(shared.size());
+        std::iota(indices.begin(), indices.end(), Id(0));
+        const auto key = [&](Id j) {
+          const auto& p = dag[shared[j][1]];
+          return std::tuple{j < keep, p.b, p.a};
+        };
+        std::sort(indices.begin(), indices.end(), [&](Id a, Id b) { return key(a) < key(b); });
+        for (Id j : indices)
+        {
+          const Id p = shared[j][1];
+          const auto& block = projectedGroups.at(p);
+          sequence.insert(sequence.end(), block.begin(), block.end());
+          if (j < keep) continue;
+          const Id copy = trial.size();
+          trial.push_back(dag[p]);
+          for (Id i : block)
+          {
+            auto& t = trial[roots[i][0]];
+            if (t.a == p) t.a = copy;
+            if (t.b == p) t.b = copy;
+          }
+        }
+        sequence.insert(sequence.end(),plain.begin(),plain.end());
+        std::vector<Step> steps;
+        const Id high = linearize(trial,roots,sequence,steps);
+        auto plan = planStream(steps,high);
+        if (plan.slots > limit) return false;
+        if (trial.size() < paths)
+        {
+          peak = plan.slots;
+          paths = trial.size();
+          cross.kept = keep;
+          cross.rebuilt = shared.size()-keep;
+          program.swap(steps);
+          source = std::move(plan.source);
+          sink = std::move(plan.sink);
+        }
+        return true;
+      };
+      // Probe both extremes, then bisect the prefix length. Changes
+      // in group order can move the peak, so this is a heuristic.
+      // Only accept improvements checked by the full slot allocator.
+      if (tryPlan(shared.size()) || shared.empty() || !tryPlan(0)) return;
+      Id low = 0, high = shared.size();
+      while (high-low > 1)
+      {
+        const Id mid = low + (high-low)/2;
+        if (tryPlan(mid)) low = mid;
+        else high = mid;
+      }
+    }
+
+  public:
+    enum class Strategy { shared, endpoints, recurrence, antisymmetric, streaming, crossTime };
 
     struct StreamStats
     {
       Id sourceBuilds = 0, sourceReuses = 0, sinkBuilds = 0;
       Id sourceProducts = 0, sinkProducts = 0;
+      CrossStats cross;
+      Id paths = 0, slots = 0;
     };
 
     explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map, bool zeroUnsmeared = false,
@@ -467,7 +756,8 @@ namespace Hadron
       if (average < 0) throw std::invalid_argument("Invalid averaging extent");
       std::vector<List> cycles;
       const bool factorEndpoints = strategy != Strategy::shared;
-      streaming = strategy == Strategy::streaming;
+      const bool optimize = strategy == Strategy::crossTime;
+      streaming = strategy == Strategy::streaming || optimize;
       if (streaming && (average || std::any_of(corrs.begin(), corrs.end(),
                           [](const auto& c) { return c.endpoints.size() != 2; })))
         throw std::invalid_argument("Streaming requires unaveraged two-point mesons");
@@ -489,38 +779,21 @@ namespace Hadron
           throw std::invalid_argument("Streaming requires smeared mesons");
       }
       else cycles = collect(corrs, header, zeroUnsmeared);
-      // Cutting an alternating six-cycle into two length-three arcs gives
-      // three choices up to swapping halves. Weight each arc by its cost
-      // divided by the number of closures that could reuse it.
+      // Keep canonical trace order for the alternative plan. Both plans
+      // write into the same scalar slots and use the same coefficients.
+      std::vector<List> original;
+      if (optimize) original = cycles;
       if (stats.exteriorTensors)
       {
-        using Arc = std::array<Id, 3>;
-        const auto arc = [](const List& c, Id i) {
-          return Arc{c[i], c[(i+1)%6], c[(i+2)%6]};
-        };
-        std::map<Arc, Id> frequency;
         std::vector<List*> alternating;
         for (auto& c : cycles)
         {
           if (c.size() != 6) continue;
           Id i = 0;
           while (i < 6 && nodes[c[i]].point == int(1+i%2)) ++i;
-          if (i < 6) continue;
-          alternating.push_back(&c);
-          for (i = 0; i < 6; ++i) ++frequency[arc(c,i)];
+          if (i == 6) alternating.push_back(&c);
         }
-        for (auto* p : alternating)
-        {
-          auto& c = *p;
-          double best = std::numeric_limits<double>::infinity();
-          Id offset = 0;
-          for (Id i = 0; i < 3; ++i)
-          {
-            const double cost = 1. / frequency.at(arc(c,i)) + 1. / frequency.at(arc(c,i+3));
-            if (cost < best) { best = cost; offset = i; }
-          }
-          std::rotate(c.begin(), c.begin() + offset, c.end());
-        }
+        cutSixes(alternating, false);
       }
       traces = cycles.size();
       // Only tabulate traces used by a fully translatable product. Other
@@ -569,7 +842,14 @@ namespace Hadron
       schedule(cycles, dynamic, program, cut, recurrent);
       schedule(cycles, local, localProgram, false, recurrent);
       localTracesInBatch = local.size();
+      if (optimize)
+      {
+        cross.originalPaths = paths;
+        cross.originalPeak = peak;
+        optimizeCrossTime(original);
+      }
     }
+    const auto& crossTimeStats() const { return cross; }
     const auto& endpointStats() const { return stats; }
     Id endpointMatrixBound() const
     {
@@ -601,6 +881,9 @@ namespace Hadron
     {
       Workspace<Data> workspace(nodes, formulas, data);
       StreamStats stats;
+      stats.cross = cross;
+      stats.paths = paths;
+      stats.slots = peak;
       std::vector<std::vector<Complex>> result, table;
       for (const auto& times : window)
       {

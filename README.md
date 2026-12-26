@@ -217,9 +217,26 @@ matrix products used to form the projections at each end.
 
 Providers may implement `void finishMesonSample(int source)` to release
 inputs after the final trace of a sample. References returned by the
-provider need to remain valid through that trace. Only the streaming
-strategy invokes the hook. Other plans can retain tensor references
+provider need to remain valid through that trace. Both streaming
+strategies invoke the hook. Other plans can retain tensor references
 across samples and correlators.
+
+`Batch::Strategy::crossTime` has the same interface and time convention
+as `streaming`. It tries a different multiplication order for alternating
+two-, four- and six-cycles. For four-cycles with two adjacent projected
+operators, it reuses the ordered product of the two ordinary operators
+and extends it into triples on the cheaper side. Plain four-cycles and
+six-cycles share pairs. The planner may rebuild a pair later in the same
+sample to keep its lifetime short. It accepts a candidate only if it
+reduces the matrix product count without increasing the streaming
+slot bound. Unsupported trace layouts retain the streaming plan.
+
+`batch.crossTimeStats()` records the original path count and peak slots
+plus the count of pairs retained or rebuilt between the two groups.
+Compare these with `batch.pathCount()` and `batch.peakMatrices()`.
+Path counts are per sample and exclude the equal-time projections.
+The optimizer changes neither the signed scalar polynomial nor the
+ordering of the output rows.
 
 ## Reorganization validation
 
