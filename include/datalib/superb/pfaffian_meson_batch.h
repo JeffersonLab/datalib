@@ -47,6 +47,8 @@ namespace Hadron
     List localPoint, localIndex;
     std::vector<bool> translate;
     int averageExtent;
+    bool streaming = false;
+    Endpoints::Projection source, sink;
     Id localTracesInBatch = 0;
     std::vector<List> products;
     std::vector<std::vector<std::pair<Id, Complex>>> rows;
@@ -306,6 +308,25 @@ namespace Hadron
           best = high;
           steps.swap(alternate);
         }
+        if (streaming && !roots.empty())
+        {
+          // The long paths can peak before any projected pair is read.
+          // Also try consuming short components first. Score both orders
+          // including the sink sums still awaiting their final read.
+          std::reverse(grouped.begin(), grouped.end());
+          alternate.clear();
+          const Id reverse = linearize(dag, roots, grouped, alternate);
+          auto chosen = planStream(steps, best);
+          auto other = planStream(alternate, reverse);
+          if (other.slots < chosen.slots)
+          {
+            steps.swap(alternate);
+            chosen = std::move(other);
+          }
+          best = chosen.slots;
+          source = std::move(chosen.source);
+          sink = std::move(chosen.sink);
+        }
       }
       if (cut)
       {
@@ -384,8 +405,52 @@ namespace Hadron
       return high;
     }
 
+    // linearize assigns slots in ascending order on their first write.
+    // A sink projection read for the last time when h slots have been
+    // opened can start in any slot >= h. Place the last reads at the
+    // high end, allowing later path products to overwrite spent sums.
+    struct StreamPlan
+    {
+      Id slots;
+      Endpoints::Projection source, sink;
+    };
+
+    StreamPlan planStream(const std::vector<Step>& steps, Id slots) const
+    {
+      StreamPlan plan{slots, {}, {}};
+      Id high = 0;
+      std::map<Id,Id> last;
+      for (const auto& step : steps)
+      {
+        if (step.kind == Step::multiply || step.kind == Step::elementalLine)
+          high = std::max(high, step.out + 1);
+        if (step.kind != Step::elementalLine) continue;
+        const Id id = lines[step.a][0];
+        if (!formulas[id].empty()) last[id] = high;
+      }
+      std::vector<Ends> reads;
+      for (const auto& [id, h] : last)
+        if (nodes[id].point == 2) plan.source.add(id, formulas[id]);
+        else reads.push_back({h, id});
+      std::sort(reads.begin(), reads.end());
+      for (const auto& [h, id] : reads)
+      {
+        plan.slots = std::max(plan.slots, h + reads.size() - plan.sink.outputs.size());
+        plan.sink.add(id, formulas[id]);
+      }
+      plan.slots = std::max({plan.slots, plan.source.prefixes.size(),
+                             plan.sink.prefixes.size() + reads.size()});
+      return plan;
+    }
+
   public:
-    enum class Strategy { shared, endpoints, recurrence, antisymmetric };
+    enum class Strategy { shared, endpoints, recurrence, antisymmetric, streaming };
+
+    struct StreamStats
+    {
+      Id sourceBuilds = 0, sourceReuses = 0, sinkBuilds = 0;
+      Id sourceProducts = 0, sinkProducts = 0;
+    };
 
     explicit PfaffianMesonBatch(const CorrPfaffianMap_t& map, bool zeroUnsmeared = false,
                                  int average = 0, bool factorEndpoints = false)
@@ -402,7 +467,11 @@ namespace Hadron
       if (average < 0) throw std::invalid_argument("Invalid averaging extent");
       std::vector<List> cycles;
       const bool factorEndpoints = strategy != Strategy::shared;
-      const bool exterior = strategy == Strategy::antisymmetric;
+      streaming = strategy == Strategy::streaming;
+      if (streaming && (average || std::any_of(corrs.begin(), corrs.end(),
+                          [](const auto& c) { return c.endpoints.size() != 2; })))
+        throw std::invalid_argument("Streaming requires unaveraged two-point mesons");
+      const bool exterior = strategy == Strategy::antisymmetric || streaming;
       const bool recurrent = strategy == Strategy::recurrence || exterior;
       if (factorEndpoints)
       {
@@ -415,6 +484,9 @@ namespace Hadron
         localProducts = plan.localProducts;
         localTraces = plan.localTraces;
         stats = plan.stats;
+        if (streaming && std::any_of(nodes.begin(), nodes.end(),
+                                    [](const auto& node) { return !node.vertex.smearedP; }))
+          throw std::invalid_argument("Streaming requires smeared mesons");
       }
       else cycles = collect(corrs, header, zeroUnsmeared);
       // Cutting an alternating six-cycle into two length-three arcs gives
@@ -504,6 +576,7 @@ namespace Hadron
       // Local path construction uses two work matrices. Closing a cut
       // against G can reuse one of them after the last matrix is ready.
       if (!traces) return 0;
+      if (streaming) return source.outputs.size() + (stats.matrixSums || stats.scalarSums ? 2 : 0);
       if (stats.scalarSums || stats.matrixSums) return stats.matrixSums + 2;
       return cuts.empty() ? 0 : 1;
     }
@@ -523,15 +596,21 @@ namespace Hadron
     // table local to this configuration and reuse it across sample times.
     template<class Data>
     std::vector<std::vector<Complex>> evaluateWindow(const std::vector<Times>& window, Data& data,
-                                                     Id matrixBytes = 64u << 20) const
+                                                     Id matrixBytes = 64u << 20,
+                                                     StreamStats* counts = nullptr) const
     {
       Workspace<Data> workspace(nodes, formulas, data);
+      StreamStats stats;
       std::vector<std::vector<Complex>> result, table;
       for (const auto& times : window)
+      {
+        if (streaming && (times.size() != 2 || times[2] != window.front()[2]))
+          throw std::invalid_argument("Streaming requires a fixed source at point two");
         for (const auto& node : nodes)
           if (node.point > times.size() || times[node.point] < 0 ||
               (averageExtent && times[node.point] >= averageExtent))
             throw std::invalid_argument("Invalid Pfaffian meson time");
+      }
       std::vector<std::vector<Complex>> block;
       Id first = 0;
       for (Id dt = 0; dt < window.size(); ++dt)
@@ -542,7 +621,7 @@ namespace Hadron
           {
             Times same = times;
             for (int i = 1; i <= same.size(); ++i) same[i] = t;
-            auto slice = execute(localProgram, localTracesInBatch, {&same,1}, data, workspace, matrixBytes);
+            auto slice = execute(localProgram, localTracesInBatch, {&same,1}, data, workspace, matrixBytes, stats);
             table.push_back(std::move(slice.front()));
           }
         if (dt == first + block.size())
@@ -553,7 +632,12 @@ namespace Hadron
             while (end < window.size() && window[end][1] == times[1] && window[end][3] == times[3])
               ++end;
           block = execute(program, traces - localTracesInBatch, {window.data()+dt, end-dt},
-                          data, workspace, matrixBytes);
+                          data, workspace, matrixBytes, stats);
+          if (streaming)
+          {
+            if constexpr (requires { data.finishMesonSample(times[2]); })
+              data.finishMesonSample(times[2]);
+          }
         }
         const auto& dynamic = block[dt-first];
         std::vector<Complex> terms(products.size());
@@ -577,6 +661,7 @@ namespace Hadron
         for (Id i = 0; i < rows.size(); ++i)
           for (const auto& [id, weight] : rows[i]) sums[i] += weight * terms[id];
       }
+      if (counts) *counts = stats;
       return result;
     }
 
@@ -591,7 +676,7 @@ namespace Hadron
     template<class Data>
     std::vector<std::vector<Complex>> execute(const std::vector<Step>& steps, Id count,
                                 std::span<const Times> bindings, Data& data,
-                                Workspace<Data>& workspace, Id matrixBytes) const
+                                Workspace<Data>& workspace, Id matrixBytes, StreamStats& counts) const
     {
       const auto& times = bindings.front();
       const int n = data.dimension();
@@ -602,12 +687,29 @@ namespace Hadron
         throw std::length_error("Pfaffian matrix budget exceeded for this meson schedule");
       std::vector<std::vector<Complex>> block(bindings.size(), std::vector<Complex>(count));
       if (!count) return block;
-      std::vector<Tensor> buffer(peak);
+      std::vector<Tensor> localBuffer;
+      auto& buffer = streaming ? workspace.pool : localBuffer;
+      buffer.resize(peak);
+      if (streaming)
+      {
+        if (workspace.projected.empty())
+        {
+          workspace.projected.resize(nodes.size());
+          workspace.source.resize(source.outputs.size());
+          counts.sourceProducts = workspace.project(source, times[2], workspace.source);
+          counts.sourceBuilds = source.outputs.size();
+        }
+        else counts.sourceReuses += source.outputs.size();
+        counts.sinkProducts += workspace.project(sink, times[1],
+                                    std::span<Tensor>(buffer).last(sink.outputs.size()));
+        counts.sinkBuilds += sink.outputs.size();
+      }
       auto& values = block.front();
       const auto elemental = [&](Id id, auto apply) {
         const auto& node = nodes[id];
         const int t = times[node.point];
-        if (!formulas.empty() && !formulas[id].empty()) apply(workspace.matrix(id, t));
+        if (streaming && workspace.projected[id]) apply(*workspace.projected[id]);
+        else if (!formulas.empty() && !formulas[id].empty()) apply(workspace.matrix(id, t));
         else apply(data.elemental(node.vertex, t));
       };
       for (const auto& [kind, out, a, b] : steps)
@@ -665,7 +767,13 @@ namespace Hadron
         else if (kind == Step::currentLoop)
         {
           const auto& j = nodes[a];
-          if (!formulas.empty() && !formulas[a].empty())
+          if (streaming && j.point == 2)
+          {
+            auto [it, fresh] = workspace.sourceScalars.try_emplace(a);
+            if (fresh) it->second = workspace.scalar(a, times[2]);
+            values[out] = it->second;
+          }
+          else if (!formulas.empty() && !formulas[a].empty())
             values[out] = workspace.scalar(a, times[j.point]);
           else if constexpr (requires { data.currentLoop(j.vertex, j.flavor, times[j.point]); })
             values[out] = data.currentLoop(j.vertex, j.flavor, times[j.point]);
@@ -675,6 +783,8 @@ namespace Hadron
           pfaffian_detail::multiply(buffer[a], buffer[b], buffer[out], n);
         else if (kind == Step::diagonal)
           for (int i = 0; i < n; ++i) values[out] += buffer[a][i*n+i];
+        else if (streaming)
+          values[out] = Endpoints::traceProduct(buffer[a], buffer[b], n);
         else
           for (int i = 0; i < n; ++i)
             for (int j = 0; j < n; ++j)

@@ -190,9 +190,36 @@ All other sectors still use the recurrence. The batch chooses cuts of
 alternating six-cycles using the frequency of both three-step paths.
 `endpointStats()` counts distinct source tensors, signed terms, retained
 entries, tuple pairs and nonzero products in the five `exterior*` fields.
-The last argument of `evaluateWindow` limits matrix workspace in bytes.
+The third argument of `evaluateWindow` limits matrix workspace in bytes.
 The bound covers path buffers and projections. Input caches, planning
 storage, scalar results and library allocations also contribute to RSS.
+
+Use `Batch::Strategy::streaming` for unaveraged, smeared v3 two-point
+functions with a fixed source at point 2. Provide absolute times. A
+new window starts with an empty source cache. The batch rejects a
+change of source within the window before accessing any tensors.
+
+```cpp
+Batch batch(map.corrs, map.header, false, 0, Batch::Strategy::streaming);
+Batch::StreamStats counts;
+const auto values = batch.evaluateWindow(window, data, matrixBytes, &counts);
+```
+
+The plan shares equal-time matrix products within each endpoint. It
+keeps the projected source matrices and local source scalar sums across
+the window. Ordered propagators between points are bound afresh at each
+sample. Sink projections occupy path slots that are free until the last
+use of that projection. The planner compares two traversal orders with
+these lifetimes included. Use `peakMatrices() + endpointMatrixBound()`
+for the total matrix count. The optional counters give the numbers of
+source projections built and reused, sink projections built and local
+matrix products used to form the projections at each end.
+
+Providers may implement `void finishMesonSample(int source)` to release
+inputs after the final trace of a sample. References returned by the
+provider need to remain valid through that trace. Only the streaming
+strategy invokes the hook. Other plans can retain tensor references
+across samples and correlators.
 
 ## Reorganization validation
 

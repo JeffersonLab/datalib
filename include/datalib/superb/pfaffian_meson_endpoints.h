@@ -728,6 +728,44 @@ namespace Hadron
       traces = std::move(kept);
     }
 
+    // Only ordinary nodes occur inside a matrix formula. Node identity
+    // includes the physical outgoing line flavor, also for mixed masses.
+    struct Projection
+    {
+      List outputs;
+      std::map<Id,Id> prefixes;
+
+      void add(Id id, const Formula& formula)
+      {
+        outputs.push_back(id);
+        for (const auto& term : formula)
+        {
+          for (Id i = 1; i < term.path.size(); ++i)
+            prefixes.try_emplace(term.path[i-1], prefixes.size());
+          for (const auto& cycle : term.loops)
+            if (cycle.size() == 2)
+              for (Id j : cycle) prefixes.try_emplace(j, prefixes.size());
+        }
+      }
+    };
+
+    // Tr(A B) without conjugation. Traverse short strips of B so its
+    // columns can share cache lines without a transposed matrix.
+    static Complex traceProduct(const Tensor& a, const Tensor& b, int n)
+    {
+      double re = 0, im = 0;
+      constexpr int strip = 16;
+      for (int k = 0; k < n; k += strip)
+        for (int i = 0; i < n; ++i)
+          for (int j = k; j < std::min(k + strip, n); ++j)
+          {
+            const auto x = a[i*n+j], y = b[j*n+i];
+            re += x.real()*y.real() - x.imag()*y.imag();
+            im += x.real()*y.imag() + x.imag()*y.real();
+          }
+      return {re, im};
+    }
+
     // Scratch is scoped to one numerical window. A projected matrix is
     // replaced when its endpoint time changes, never multiplied by the
     // number of samples. Local operator paths contain no unsmeared fields.
@@ -741,13 +779,17 @@ namespace Hadron
       Id volume;
       Tensor path, tmp;
       std::map<Id, std::pair<int,Tensor>> matrices;
+      std::vector<Tensor> pool, source;
+      std::vector<Tensor*> projected;
+      std::map<Id,Complex> sourceScalars;
 
       Workspace(const std::vector<Node>& v, const std::vector<Formula>& f, Data& d)
         : nodes(v), formulas(f), data(d), n(d.dimension()), volume(Id(n)*n) {}
 
-      void check(const Tensor& x) const
+      const Tensor& check(const Tensor& x) const
       {
         if (x.size() != volume) throw std::invalid_argument("Invalid endpoint matrix dimension");
+        return x;
       }
 
       // M_1 P_11 M_2 ... P_11 M_k, with both external axes left open.
@@ -797,6 +839,76 @@ namespace Hadron
         Coefficient sum;
         for (const auto& term : formulas[id]) sum += coefficient(term, t);
         return sum.value();
+      }
+
+      // All projections at one point and one time. Keep U_i = M_i P(t,t)
+      // in the idle path pool. Form each V_jk = U_j M_k once, scatter
+      // its weighted contributions and consume every U_i V_jk before
+      // overwriting V_jk. No collection of pair or triple matrices lives
+      // beyond this call. Return the number of local matrix products.
+      Id project(const Projection& plan, int t, std::span<Tensor> outputs)
+      {
+        const auto elemental = [&](Id id) -> decltype(auto) {
+          return data.elemental(nodes[id].vertex, t);
+        };
+        for (auto [id, slot] : plan.prefixes)
+        {
+          const auto& p = data.propagator(nodes[id].flavor, t, t);
+          check(p);
+          pfaffian_detail::multiply(check(elemental(id)), p, pool[slot], n);
+        }
+        Id products = plan.prefixes.size();
+        const auto u = [&](Id id) -> const Tensor& { return pool[plan.prefixes.at(id)]; };
+        const auto add = [&](Id id, Complex weight, const Tensor& m) {
+          auto& result = *projected[id];
+          for (Id i = 0; i < volume; ++i) result[i] += weight * m[i];
+        };
+        using Weights = std::vector<std::pair<Id,Complex>>;
+        std::map<std::pair<Id,Id>, std::map<Id,Weights>> suffixes;
+        std::map<List,Complex> closed;
+        for (Id i = 0; i < plan.outputs.size(); ++i)
+        {
+          const Id id = plan.outputs[i];
+          projected[id] = &outputs[i];
+          outputs[i].assign(volume, {});
+          for (const auto& term : formulas[id])
+          {
+            Complex weight = term.weight;
+            for (const auto& cycle : term.loops)
+            {
+              auto [it, fresh] = closed.try_emplace(cycle);
+              if (fresh)
+                it->second = cycle.size() == 2 ? traceProduct(u(cycle[0]), u(cycle[1]), n)
+                                               : loop(cycle, t);
+              weight *= it->second;
+            }
+            const auto& ids = term.path;
+            const Id k = ids.size();
+            if (k == 1) add(id, weight, check(elemental(ids.front())));
+            else
+            {
+              // nodes.size() denotes the pair itself, without a prefix.
+              const Id first = k == 3 ? ids[0] : nodes.size();
+              suffixes[{ids[k-2], ids[k-1]}][first].emplace_back(id, weight);
+            }
+          }
+        }
+        for (const auto& [pair, uses] : suffixes)
+        {
+          pfaffian_detail::multiply(u(pair.first), check(elemental(pair.second)), path, n);
+          ++products;
+          for (const auto& [first, weights] : uses)
+          {
+            if (first != nodes.size())
+            {
+              pfaffian_detail::multiply(u(first), path, tmp, n);
+              ++products;
+            }
+            for (auto [id, weight] : weights)
+              add(id, weight, first == nodes.size() ? path : tmp);
+          }
+        }
+        return products;
       }
 
       const Tensor& matrix(Id id, int t)
