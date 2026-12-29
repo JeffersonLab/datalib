@@ -97,6 +97,9 @@ libdatalib_serial_a_SOURCES += lib/baryon_elem_type.cc lib/meson_elem_type.cc li
 nobase_datalibheaders_HEADERS += include/datalib/superb/pfaffian_dense.h \
     include/datalib/superb/pfaffian_baryon_cache.h \
     include/datalib/superb/pfaffian_sum.h \
+    include/datalib/superb/pfaffian_four_cycle.h \
+    include/datalib/superb/pfaffian_spin_blocks.h \
+    include/datalib/superb/pfaffian_spin_demand.h \
     include/datalib/superb/pfaffian_meson_endpoints.h \
     include/datalib/superb/pfaffian_meson_batch.h
 nobase_datalibheaders_HEADERS += include/datalib/superb/baryon_elem_type.h include/datalib/superb/baryon_superb.h include/datalib/superb/colorvec_matelem_type.h include/datalib/superb/disco_superb.h include/datalib/superb/genprop4.h include/datalib/superb/glueball_elem_type.h include/datalib/superb/glueball_superb.h include/datalib/superb/tetraquark_elem_type.h include/datalib/superb/tetraquark_superb.h include/datalib/superb/meson_elem_type.h include/datalib/superb/meson_superb.h include/datalib/superb/prop_elem_type.h include/datalib/superb/prop_superb.h include/datalib/superb/superb_aux.h include/datalib/superb/superb_contractions.h include/datalib/superb/superb_tensor.h include/datalib/superb/twoquark_gamma_util.h include/datalib/superb/twoquark_operators_util.h include/datalib/superb/types.h include/datalib/superb/unsmeared_genprop4_elem.h include/datalib/superb/unsmeared_meson_elem.h include/datalib/superb/unsmeared_twoquark_disco.h

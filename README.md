@@ -238,6 +238,43 @@ Path counts are per sample and exclude the equal-time projections.
 The optimizer changes neither the signed scalar polynomial nor the
 ordering of the output rows.
 
+`Batch::Strategy::exactFour` builds on `crossTime`. For each ordered
+pair of ordinary mesons, match projected rows and columns across every
+correlator and opposite endpoint. For exact proportionality with factors
+±1, ±i or ±1±i, combine the projected line matrices and close only the
+representative traces. The coefficient test checks binary64 addition
+residuals and disables folding under fast-math. A spectator trace or an
+unrecognized relation leaves that contraction available for dense
+evaluation. The allocated matrix slots include all combination buffers.
+`batch.fourCycleStats()` reports the baseline path count, examined and
+reduced blocks, skipped trace closures and scheduled additions.
+
+`Batch::Strategy::exactFourSpin` also handles bare matrices with exactly
+one active dense block per spin row and column. It can share a dense
+propagator product across a group of bare pairs with a common right
+factor. It reuses the projection scratch buffer for this purpose. Other
+spin patterns fall back to the full matrix multiply. Distillation indices
+are dense throughout. `StreamStats::spinProducts` counts successful panel
+applications across a window, including `spinPairs` for the grouped pairs.
+`spinBridges` counts extra dense products to share their right factors.
+
+`Batch::Strategy::backwardSpin` extends `exactFourSpin` to general 4 × 4
+spin-block masks. It computes possible support for each matrix value,
+then propagates requests backwards from traces and unions all consumer
+demands. Fixed-source projections keep all possible blocks across the
+window. Sink projections and outgoing lines are specialized per sample.
+The [mask kernels](include/datalib/superb/pfaffian_spin_blocks.h)
+multiply dense mode blocks. The [reverse pass](include/datalib/superb/pfaffian_spin_demand.h)
+tracks logical values independently of temporary slot reuse.
+
+For `StreamStats::backward`, compare `available` with `required` for
+the number of output blocks and `possible` with `executed` for the
+number of cubic mode-block products. These counts cover the window.
+A full matrix product with four spins costs 64 such products. Trace
+closures and sums are quadratic and excluded from the cubic count.
+All backward counts are zero for the dense fallback when the dimension
+is not divisible by four.
+
 ## Reorganization validation
 
 [Full regression and build reports](docs/reorg/README.md) record the tested

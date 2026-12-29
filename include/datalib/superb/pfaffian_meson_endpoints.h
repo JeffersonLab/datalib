@@ -1,6 +1,7 @@
 #pragma once
 
 #include <datalib/superb/pfaffian_sum.h>
+#include <datalib/superb/pfaffian_spin_demand.h>
 #include <set>
 #include <span>
 #include <tuple>
@@ -749,6 +750,23 @@ namespace Hadron
       }
     };
 
+    // Mirror the (prefix, suffix, triple) sharing in Workspace::project.
+    // Every use in every projected sum feeds the same logical product.
+    struct ProjectionSpin
+    {
+      using Demand = pfaffian_detail::SpinDemand;
+      Demand* graph = nullptr;
+      Demand::Counts* counts = nullptr;
+      std::map<Id,Id> prefixes;
+      std::map<std::pair<Id,Id>,Id> pairs;
+      std::map<std::array<Id,3>,Id> triples;
+
+      void multiply(Id id, const Tensor& a, const Tensor& b, Tensor& out, int n, Id& spins) const
+      {
+        if (graph->multiply(id,a,b,out,n,*counts)) ++spins;
+      }
+    };
+
     // Tr(A B) without conjugation. Traverse short strips of B so its
     // columns can share cache lines without a transposed matrix.
     static Complex traceProduct(const Tensor& a, const Tensor& b, int n)
@@ -782,6 +800,8 @@ namespace Hadron
       std::vector<Tensor> pool, source;
       std::vector<Tensor*> projected;
       std::map<Id,Complex> sourceScalars;
+      pfaffian_detail::SpinDemand::Counts* localCounts = nullptr;
+      Id* localSpins = nullptr;
 
       Workspace(const std::vector<Node>& v, const std::vector<Formula>& f, Data& d)
         : nodes(v), formulas(f), data(d), n(d.dimension()), volume(Id(n)*n) {}
@@ -793,18 +813,44 @@ namespace Hadron
       }
 
       // M_1 P_11 M_2 ... P_11 M_k, with both external axes left open.
-      const Tensor& chain(const List& ids, int t)
+      const Tensor& chain(const List& ids, int t, bool closing = false)
       {
         path = data.elemental(nodes[ids.front()].vertex, t);
         check(path);
+        // A closed scalar loop is a separate consumer. It has no matrix
+        // dependencies outside this chain, so solve it on demand, including
+        // the support of the last propagator in the trace.
+        pfaffian_detail::SpinDemand local;
+        List operations;
+        if (localCounts && closing && ids.size() > 1)
+        {
+          Id current = local.input(path,n);
+          for (Id i = 1; i < ids.size(); ++i)
+          {
+            const Id p = local.input(data.propagator(nodes[ids[i-1]].flavor,t,t), n);
+            const Id m = local.input(data.elemental(nodes[ids[i]].vertex,t), n);
+            operations.push_back(current = local.product(current,p));
+            operations.push_back(current = local.product(current,m));
+          }
+          local.trace(current, local.input(data.propagator(nodes[ids.back()].flavor,t,t), n));
+          local.propagate();
+        }
         for (Id i = 1; i < ids.size(); ++i)
         {
           const auto& p = data.propagator(nodes[ids[i-1]].flavor, t, t);
           const auto& m = data.elemental(nodes[ids[i]].vertex, t);
           check(p);
           check(m);
-          pfaffian_detail::multiply(path, p, tmp, n);
-          pfaffian_detail::multiply(tmp, m, path, n);
+          if (operations.empty())
+          {
+            pfaffian_detail::multiply(path, p, tmp, n);
+            pfaffian_detail::multiply(tmp, m, path, n);
+          }
+          else
+          {
+            if (local.multiply(operations[2*i-2], path, p, tmp, n, *localCounts)) ++*localSpins;
+            if (local.multiply(operations[2*i-1], tmp, m, path, n, *localCounts)) ++*localSpins;
+          }
         }
         return path;
       }
@@ -818,7 +864,7 @@ namespace Hadron
             return data.currentLoop(node.vertex, node.flavor, t);
           else throw std::invalid_argument("Missing disconnected current provider");
         }
-        const auto& m = chain(ids, t);
+        const auto& m = chain(ids, t, true);
         const auto& p = data.propagator(node.flavor, t, t);
         check(p);
         Complex z{};
@@ -846,8 +892,13 @@ namespace Hadron
       // its weighted contributions and consume every U_i V_jk before
       // overwriting V_jk. No collection of pair or triple matrices lives
       // beyond this call. Return the number of local matrix products.
-      Id project(const Projection& plan, int t, std::span<Tensor> outputs)
+      Id project(const Projection& plan, int t, std::span<Tensor> outputs, Id* spins = nullptr,
+                 const ProjectionSpin* pruning = nullptr)
       {
+        const auto multiplyBare = [&](const Tensor& a, const Tensor& b, Tensor& out, bool left) {
+          if (spins && pfaffian_detail::spinMultiply(a, b, out, n, left)) ++*spins;
+          else pfaffian_detail::multiply(a, b, out, n);
+        };
         const auto elemental = [&](Id id) -> decltype(auto) {
           return data.elemental(nodes[id].vertex, t);
         };
@@ -855,7 +906,9 @@ namespace Hadron
         {
           const auto& p = data.propagator(nodes[id].flavor, t, t);
           check(p);
-          pfaffian_detail::multiply(check(elemental(id)), p, pool[slot], n);
+          if (pruning)
+            pruning->multiply(pruning->prefixes.at(id), check(elemental(id)), p, pool[slot], n, *spins);
+          else multiplyBare(check(elemental(id)), p, pool[slot], true);
         }
         Id products = plan.prefixes.size();
         const auto u = [&](Id id) -> const Tensor& { return pool[plan.prefixes.at(id)]; };
@@ -895,13 +948,17 @@ namespace Hadron
         }
         for (const auto& [pair, uses] : suffixes)
         {
-          pfaffian_detail::multiply(u(pair.first), check(elemental(pair.second)), path, n);
+          if (pruning)
+            pruning->multiply(pruning->pairs.at(pair), u(pair.first), check(elemental(pair.second)), path, n, *spins);
+          else multiplyBare(u(pair.first), check(elemental(pair.second)), path, false);
           ++products;
           for (const auto& [first, weights] : uses)
           {
             if (first != nodes.size())
             {
-              pfaffian_detail::multiply(u(first), path, tmp, n);
+              if (pruning)
+                pruning->multiply(pruning->triples.at({first,pair.first,pair.second}), u(first), path, tmp, n, *spins);
+              else pfaffian_detail::multiply(u(first), path, tmp, n);
               ++products;
             }
             for (auto [id, weight] : weights)

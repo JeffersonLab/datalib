@@ -1,6 +1,7 @@
 #pragma once
 
 #include <datalib/superb/pfaffian_meson_endpoints.h>
+#include <datalib/superb/pfaffian_four_cycle.h>
 #include <numeric>
 #include <span>
 #include <tuple>
@@ -19,14 +20,18 @@ namespace Hadron
     using Times = Datalib::Model::Array1dO<int>;
     static constexpr Id none = std::numeric_limits<Id>::max();
 
+    using Weights = pfaffian_detail::FourCycleWeights;
+    using Phase = Weights::Phase;
     struct Step
     {
-      enum Kind { elementalLine, multiply, diagonal, close, currentLoop, closeCurrent } kind;
+      enum Kind { elementalLine, multiply, combine, diagonal, close, currentLoop, closeCurrent } kind;
       Id out, a, b; // elementalLine takes a node and destination point
+      Phase phase{}; // combine adds phase times the second argument
     };
     struct Path
     {
       Id length, a, b; // length 1 takes node/point, others take child path IDs
+      Phase phase{}; // length 0 is an elementwise linear combination
     };
     using Ends = std::array<Id, 2>;
 
@@ -47,7 +52,9 @@ namespace Hadron
     List localPoint, localIndex;
     std::vector<bool> translate;
     int averageExtent;
-    bool streaming = false;
+    bool streaming = false, spinBlocks = false, backward = false;
+    struct Bridge { Id node = none; bool build = false; };
+    std::vector<Bridge> bridges;
     Endpoints::Projection source, sink;
     Id localTracesInBatch = 0;
     std::vector<List> products;
@@ -367,7 +374,7 @@ namespace Hadron
       Id high = 0;
       List uses(dag.size()), slot(dag.size(), none), free;
       for (const auto& p : dag)
-        if (p.length > 1) { ++uses[p.a]; ++uses[p.b]; }
+        if (p.length != 1) { ++uses[p.a]; ++uses[p.b]; }
       for (auto [a, b] : roots)
       {
         if (a != none) ++uses[a];
@@ -378,12 +385,13 @@ namespace Hadron
       };
       const auto emit = [&](auto&& self, Id p) -> Id {
         if (slot[p] != none) return slot[p];
-        auto [length, a, b] = dag[p];
-        if (length > 1) { a = self(self, a); b = self(self, b); }
+        auto [length, a, b, phase] = dag[p];
+        if (length != 1) { a = self(self, a); b = self(self, b); }
         if (free.empty()) slot[p] = high++;
         else { slot[p] = free.back(); free.pop_back(); }
-        steps.push_back({length == 1 ? Step::elementalLine : Step::multiply, slot[p], a, b});
-        if (length > 1) { release(dag[p].a); release(dag[p].b); }
+        const auto kind = !length ? Step::combine : length == 1 ? Step::elementalLine : Step::multiply;
+        steps.push_back({kind, slot[p], a, b, phase});
+        if (length != 1) { release(dag[p].a); release(dag[p].b); }
         return slot[p];
       };
       for (Id i : order)
@@ -400,7 +408,7 @@ namespace Hadron
         release(a);
         if (b != none) release(b);
       }
-      if (free.size() != high || steps.size() != dag.size() + roots.size())
+      if (free.size() != high || steps.size() != dag.size() + order.size())
         throw std::logic_error("Incomplete Pfaffian meson schedule");
       return high;
     }
@@ -422,7 +430,7 @@ namespace Hadron
       std::map<Id,Id> last;
       for (const auto& step : steps)
       {
-        if (step.kind == Step::multiply || step.kind == Step::elementalLine)
+        if (step.kind == Step::multiply || step.kind == Step::combine || step.kind == Step::elementalLine)
           high = std::max(high, step.out + 1);
         if (step.kind != Step::elementalLine) continue;
         const Id id = lines[step.a][0];
@@ -568,13 +576,60 @@ namespace Hadron
       Id originalPaths = 0, originalPeak = 0, kept = 0, rebuilt = 0;
     };
 
+    struct FourStats
+    {
+      Id originalPaths = 0, blocks = 0, reduced = 0, savedTraces = 0, combinations = 0;
+    };
+
   private:
     CrossStats cross;
+    FourStats four;
+
+    // For consecutive bare pairs (M_i P)(M_j Q), hoist P(M_j Q)
+    // when at least two left mesons can use it. One dense product and
+    // k spin permutations cost (1+k/4) full products. Projection has
+    // finished, so its path buffer is free until another local loop.
+    void planBridges()
+    {
+      if (!stats.matrixSums || paths >= cross.originalPaths) return;
+      bridges.resize(program.size());
+      List bare(peak, none);
+      Id start = none, right = none, first = none;
+      for (Id k = 0; k < program.size(); ++k)
+      {
+        const auto& s = program[k];
+        if (s.kind == Step::elementalLine)
+        {
+          const auto [id,current] = lines[s.a];
+          bare[s.out] = current == none && formulas[id].empty() ? id : none;
+        }
+        else if (s.kind == Step::multiply)
+        {
+          const Id i = bare[s.a], j = bare[s.b];
+          bare[s.out] = none;
+          if (i == none || j == none) continue;
+          if (start == none || j != right || nodes[i].point != nodes[first].point ||
+              nodes[i].flavor != nodes[first].flavor)
+          {
+            start = k;
+            first = i;
+            right = j;
+          }
+          else
+          {
+            bridges[start] = {first,true};
+            bridges[k] = {i,false};
+          }
+        }
+        else if (s.kind == Step::combine) bare[s.out] = none;
+        else if (s.kind == Step::currentLoop) start = none;
+      }
+    }
 
     // Rewrite only alternating v3 two-point cycles. An elementary path
     // is a node followed by the line to the other endpoint, even when
     // their two numerical times happen to coincide.
-    void optimizeCrossTime(std::vector<List>& cycles)
+    void optimizeCrossTime(std::vector<List> cycles, bool factor, bool groupByRight = false)
     {
       struct PairGroup
       {
@@ -608,12 +663,13 @@ namespace Hadron
       }
 
       if (groups.empty() && sixes.empty()) return;
+      if (factor) four.blocks = groups.size();
       std::vector<List*> sixCycles;
       for (Id i : sixes) sixCycles.push_back(&cycles[i]);
       cutSixes(sixCycles, true);
 
       std::vector<Path> dag;
-      std::vector<Ends> roots(cycles.size());
+      std::vector<Ends> roots(cycles.size(), Ends{none,none});
       std::map<Ends,Id> joins;
       List leaf(nodes.size(), none);
       for (Id i = 0; i < lines.size(); ++i)
@@ -624,7 +680,7 @@ namespace Hadron
       }
       const auto join = [&](Id a, Id b) {
         auto [it, fresh] = joins.try_emplace(Ends{a,b}, dag.size());
-        if (fresh) dag.push_back({dag[a].length + dag[b].length, a, b});
+        if (fresh) dag.push_back({std::max(Id(1),dag[a].length) + std::max(Id(1),dag[b].length), a, b});
         return it->second;
       };
       const auto pair = [&](Id a, Id b) { return join(leaf[a], leaf[b]); };
@@ -646,36 +702,98 @@ namespace Hadron
       }
       const auto [plain, rank] = plainOrder(dag, roots, fours, sixes);
 
+      // A projected four-cycle can be folded only if it occurs by
+      // itself. A spectator trace would be part of the signature too.
+      std::map<Id,std::vector<std::pair<Id,Complex>>> weights;
+      std::set<Id> coupled;
+      if (factor)
+        for (Id r = 0; r < rows.size(); ++r)
+          for (const auto& [id, w] : rows[r])
+          {
+            const auto& term = products[id];
+            if (term.size() == 1) weights[term.front()].emplace_back(r,w);
+            else coupled.insert(term.begin(),term.end());
+          }
+
+      // Combine complete elemental-line products, after the outgoing
+      // flavors and times have been bound. Intern identical sums across
+      // spectator pairs. They cost O(N^2), not a new O(N^3) product.
+      std::map<std::tuple<Id,Id,Phase>,Id> combinations;
+      const auto combine = [&](Id id, const Weights::Classes& classes) {
+        Id result = leaf[id];
+        if (classes.empty()) return result;
+        for (const auto& [other, phase] : classes.at(id))
+        {
+          const Id rhs = leaf[other];
+          auto [it, fresh] = combinations.try_emplace(std::tuple{result,rhs,phase}, dag.size());
+          if (fresh) dag.push_back({0,result,rhs,phase});
+          result = it->second;
+        }
+        return result;
+      };
+
       // tr(A B C D) = tr(((C D) A) B) = tr((B (C D)) A).
-      // For each ordered plain pair, extend it on the side with fewer
-      // distinct projected neighbours. Close every use of a triple
-      // before building the next one.
+      // Choose the cheaper side after folding both coefficient axes.
+      Id reduced = 0, skipped = 0;
       std::map<Id,List> projectedGroups;
       std::vector<Ends> shared;
       for (const auto& [cd, group] : groups)
       {
+        Weights::Classes left, right;
+        if (factor)
+        {
+          Weights w;
+          bool eligible = true;
+          for (auto [i,a,b] : group.terms)
+          {
+            if (coupled.contains(i) || !weights.contains(i)) { eligible = false; break; }
+            for (const auto& [r,z] : weights.at(i)) w.add(r,a,b,z);
+          }
+          if (eligible)
+          {
+            left = Weights::factor(w.left);
+            right = Weights::factor(w.right);
+            if (left.size() < group.left.size() || right.size() < group.right.size()) ++reduced;
+          }
+        }
+        const bool extendLeft = left.empty() ? group.left.size() <= group.right.size()
+                                             : left.size() <= right.size();
         const Id p = pair(cd[0],cd[1]);
         auto& block = projectedGroups[p];
         for (auto [i,a,b] : group.terms)
         {
-          roots[i] = group.left.size() <= group.right.size()
-                   ? Ends{join(p,leaf[a]), leaf[b]} : Ends{join(leaf[b],p), leaf[a]};
+          // Only representatives are scheduled. The other scalar
+          // slots stay zero. The original row weights remain intact.
+          if (!left.empty() && (!left.contains(a) || !right.contains(b))) { ++skipped; continue; }
+          const Id x = combine(a,left), y = combine(b,right);
+          roots[i] = extendLeft ? Ends{join(p,x), y} : Ends{join(y,p), x};
           block.push_back(i);
         }
         std::sort(block.begin(), block.end(), [&](Id a, Id b) { return roots[a] < roots[b]; });
         if (rank.contains(p)) shared.push_back({rank.at(p),p});
       }
+      if (factor && !reduced) return;
       std::sort(shared.begin(),shared.end());
 
       // Reusing a pair across the boundary extends its lifetime. Keep
       // the earliest consumers first. Rebuild the other pairs when
       // needed so that matrix storage stays within the streaming bound.
+      List unshared;
+      for (const auto& [p, block] : projectedGroups)
+        if (!rank.contains(p)) unshared.push_back(p);
+      if (groupByRight)
+        std::sort(unshared.begin(), unshared.end(), [&](Id a, Id b) {
+          return Ends{dag[a].b,dag[a].a} < Ends{dag[b].b,dag[b].a};
+        });
       const Id limit = peak;
       const auto tryPlan = [&](Id keep) {
         auto trial = dag;
         auto sequence = twos;
-        for (const auto& [p, block] : projectedGroups)
-          if (!rank.contains(p)) sequence.insert(sequence.end(), block.begin(), block.end());
+        for (Id p : unshared)
+        {
+          const auto& block = projectedGroups.at(p);
+          sequence.insert(sequence.end(), block.begin(), block.end());
+        }
         // Process pairs that will be rebuilt first. Within each part,
         // group by the second node to release projected lines early.
         List indices(shared.size());
@@ -705,10 +823,14 @@ namespace Hadron
         const Id high = linearize(trial,roots,sequence,steps);
         auto plan = planStream(steps,high);
         if (plan.slots > limit) return false;
-        if (trial.size() < paths)
+        const Id cubic = trial.size() - combinations.size();
+        if (cubic < paths || (cubic == paths && (groupByRight || skipped > four.savedTraces)))
         {
           peak = plan.slots;
-          paths = trial.size();
+          paths = cubic;
+          four.reduced = reduced;
+          four.savedTraces = skipped;
+          four.combinations = combinations.size();
           cross.kept = keep;
           cross.rebuilt = shared.size()-keep;
           program.swap(steps);
@@ -731,13 +853,17 @@ namespace Hadron
     }
 
   public:
-    enum class Strategy { shared, endpoints, recurrence, antisymmetric, streaming, crossTime };
+    enum class Strategy { shared, endpoints, recurrence, antisymmetric, streaming, crossTime,
+                          exactFour, exactFourSpin, backwardSpin };
 
     struct StreamStats
     {
+      pfaffian_detail::SpinDemand::Counts backward;
       Id sourceBuilds = 0, sourceReuses = 0, sinkBuilds = 0;
       Id sourceProducts = 0, sinkProducts = 0;
+      Id spinProducts = 0, spinBridges = 0, spinPairs = 0;
       CrossStats cross;
+      FourStats four;
       Id paths = 0, slots = 0;
     };
 
@@ -756,7 +882,10 @@ namespace Hadron
       if (average < 0) throw std::invalid_argument("Invalid averaging extent");
       std::vector<List> cycles;
       const bool factorEndpoints = strategy != Strategy::shared;
-      const bool optimize = strategy == Strategy::crossTime;
+      backward = strategy == Strategy::backwardSpin;
+      spinBlocks = strategy == Strategy::exactFourSpin || backward;
+      const bool factor = strategy == Strategy::exactFour || spinBlocks;
+      const bool optimize = strategy == Strategy::crossTime || factor;
       streaming = strategy == Strategy::streaming || optimize;
       if (streaming && (average || std::any_of(corrs.begin(), corrs.end(),
                           [](const auto& c) { return c.endpoints.size() != 2; })))
@@ -846,9 +975,23 @@ namespace Hadron
       {
         cross.originalPaths = paths;
         cross.originalPeak = peak;
-        optimizeCrossTime(original);
+        if (factor)
+        {
+          optimizeCrossTime(original, false);
+          four.originalPaths = paths;
+          optimizeCrossTime(original, true);
+          if (spinBlocks)
+          {
+            // Try grouping more bare pairs by right factor, keeping
+            // the accepted path count and storage as hard limits.
+            optimizeCrossTime(std::move(original), four.reduced != 0, true);
+            planBridges();
+          }
+        }
+        else optimizeCrossTime(std::move(original), false);
       }
     }
+    const auto& fourCycleStats() const { return four; }
     const auto& crossTimeStats() const { return cross; }
     const auto& endpointStats() const { return stats; }
     Id endpointMatrixBound() const
@@ -882,6 +1025,7 @@ namespace Hadron
       Workspace<Data> workspace(nodes, formulas, data);
       StreamStats stats;
       stats.cross = cross;
+      stats.four = four;
       stats.paths = paths;
       stats.slots = peak;
       std::vector<std::vector<Complex>> result, table;
@@ -956,6 +1100,150 @@ namespace Hadron
     }
 
   private:
+    using Demand = pfaffian_detail::SpinDemand;
+    using Blocks = pfaffian_detail::SpinBlocks;
+    struct SpinPlan
+    {
+      Demand graph;
+      Endpoints::ProjectionSpin source, sink;
+      struct Entry
+      {
+        Id value = none, bridge = none;
+        bool useBridge = false;
+        Blocks::Mask closure = Blocks::full;
+      };
+      std::vector<Entry> steps;
+    };
+
+    // Assign a new logical value at every slot write, then propagate the
+    // union of consumer demands in reverse. No spin choice persists from a
+    // previous sink. Only the already-built source matrices may be reused.
+    template<class Data>
+    void planSpins(SpinPlan& plan, const Times& times, Workspace<Data>& workspace,
+                   Demand::Counts& counts) const
+    {
+      auto& graph = plan.graph;
+      auto& data = workspace.data;
+      const int n = workspace.n;
+      List bare(nodes.size(), none), projected(nodes.size(), none);
+      const auto elemental = [&](Id id) {
+        const auto& node = nodes[id];
+        if (bare[id] == none)
+          bare[id] = graph.input(data.elemental(node.vertex, times[node.point]), n);
+        return bare[id];
+      };
+      std::map<std::tuple<char,int,int>,Id> props;
+      const auto line = [&](Id id, Id dest) {
+        const auto& node = nodes[id];
+        const int t = times[node.point], u = times[dest];
+        auto [it, fresh] = props.try_emplace(std::tuple{node.flavor,t,u});
+        if (fresh) it->second = graph.input(data.propagator(node.flavor,t,u), n);
+        return it->second;
+      };
+
+      // Follow the same shared U_i, U_j M_k and U_i (U_j M_k) products
+      // as project(). A local two-cycle also consumes the corresponding U's.
+      const auto project = [&](const Endpoints::Projection& p, Endpoints::ProjectionSpin& ids) {
+        ids.graph = &graph;
+        ids.counts = &counts;
+        for (auto [id,slot] : p.prefixes)
+          ids.prefixes[id] = graph.product(elemental(id), line(id,nodes[id].point));
+        for (Id id : p.outputs)
+          for (const auto& term : formulas[id])
+          {
+            for (const auto& cycle : term.loops)
+              if (cycle.size() == 2)
+                graph.trace(ids.prefixes.at(cycle[0]), ids.prefixes.at(cycle[1]));
+            const auto& path = term.path;
+            const auto k = path.size();
+            Id value;
+            if (k == 1) value = elemental(path.front());
+            else
+            {
+              if (k != 2 && k != 3) throw std::logic_error("Unexpected projected path length");
+              const Id j = path[k-2], last = path.back();
+              auto [pair,fresh] = ids.pairs.try_emplace(std::pair{j,last});
+              if (fresh) pair->second = graph.product(ids.prefixes.at(j), elemental(last));
+              value = pair->second;
+              if (k == 3)
+              {
+                auto [triple,add] = ids.triples.try_emplace(std::array{path[0],j,last});
+                if (add) triple->second = graph.product(ids.prefixes.at(path[0]), value);
+                value = triple->second;
+              }
+            }
+            auto& total = projected[id];
+            total = total == none ? value : graph.sum(total,value);
+          }
+      };
+      if (workspace.projected.empty())
+      {
+        project(source, plan.source);
+        // A later sink can request a different subset of these blocks.
+        for (Id id : source.outputs) graph.keep(projected[id]);
+      }
+      else
+        for (Id id : source.outputs)
+          projected[id] = graph.input(*workspace.projected[id], n);
+      project(sink, plan.sink);
+
+      List slot(peak,none);
+      plan.steps.resize(program.size());
+      Id bridge = none;
+      for (Id k = 0; k < program.size(); ++k)
+      {
+        const auto& [kind,out,a,b,phase] = program[k];
+        auto& op = plan.steps[k];
+        if (kind == Step::elementalLine)
+        {
+          const auto [id,current] = lines[a];
+          const Id m = projected[id] == none ? elemental(id) : projected[id];
+          op.value = slot[out] = graph.product(m, line(id,b));
+        }
+        else if (kind == Step::combine)
+          op.value = slot[out] = graph.sum(slot[a],slot[b]);
+        else if (kind == Step::multiply)
+        {
+          if (!bridges.empty() && bridges[k].build)
+          {
+            // Compare both associations in units of dense N^3 work. Share
+            // P (M_j Q) only if the savings over the group pay for it.
+            const Id id = bridges[k].node, p = line(id,3-nodes[id].point);
+            const auto right = graph.mask(slot[b]), prop = graph.mask(p);
+            const auto shared = Blocks::product(prop,right);
+            Id savings = 0;
+            for (Id j = k; j < bridges.size() && (j == k || !bridges[j].build); ++j)
+              if (bridges[j].node != none)
+              {
+                const auto m = graph.mask(elemental(bridges[j].node));
+                const Id normal = Blocks::cost(Blocks::product(m,prop),right,Blocks::full);
+                const Id grouped = Blocks::cost(m,shared,Blocks::full);
+                if (grouped < normal) savings += normal - grouped;
+              }
+            bridge = savings > Blocks::cost(prop,right,shared) ? graph.product(p,slot[b]) : none;
+            op.bridge = bridge;
+          }
+          if (bridge != none && bridges[k].node != none)
+          {
+            const Id m = elemental(bridges[k].node);
+            if (Blocks::cost(graph.mask(m),graph.mask(bridge),Blocks::full) <
+                Blocks::cost(graph.mask(slot[a]),graph.mask(slot[b]),Blocks::full))
+            {
+              op.useBridge = true;
+              op.value = slot[out] = graph.product(m,bridge);
+              continue;
+            }
+          }
+          op.value = slot[out] = graph.product(slot[a],slot[b]);
+        }
+        else if (kind == Step::diagonal) graph.diagonal(slot[a]);
+        else if (kind == Step::close) op.closure = graph.trace(slot[a],slot[b]);
+        else if (kind == Step::currentLoop) bridge = none;
+        else throw std::logic_error("Unexpected current in backward spin schedule");
+      }
+      graph.propagate();
+    }
+
     template<class Data>
     std::vector<std::vector<Complex>> execute(const std::vector<Step>& steps, Id count,
                                 std::span<const Times> bindings, Data& data,
@@ -973,18 +1261,29 @@ namespace Hadron
       std::vector<Tensor> localBuffer;
       auto& buffer = streaming ? workspace.pool : localBuffer;
       buffer.resize(peak);
+      SpinPlan plan;
+      const bool prune = backward && n % 4 == 0;
+      if (prune)
+      {
+        workspace.localCounts = &counts.backward;
+        workspace.localSpins = &counts.spinProducts;
+        planSpins(plan, times, workspace, counts.backward);
+      }
       if (streaming)
       {
+        auto* spins = spinBlocks ? &counts.spinProducts : nullptr;
         if (workspace.projected.empty())
         {
           workspace.projected.resize(nodes.size());
           workspace.source.resize(source.outputs.size());
-          counts.sourceProducts = workspace.project(source, times[2], workspace.source);
+          counts.sourceProducts = workspace.project(source, times[2], workspace.source, spins,
+                                                     prune ? &plan.source : nullptr);
           counts.sourceBuilds = source.outputs.size();
         }
         else counts.sourceReuses += source.outputs.size();
         counts.sinkProducts += workspace.project(sink, times[1],
-                                    std::span<Tensor>(buffer).last(sink.outputs.size()));
+                                    std::span<Tensor>(buffer).last(sink.outputs.size()), spins,
+                                    prune ? &plan.sink : nullptr);
         counts.sinkBuilds += sink.outputs.size();
       }
       auto& values = block.front();
@@ -995,8 +1294,9 @@ namespace Hadron
         else if (!formulas.empty() && !formulas[id].empty()) apply(workspace.matrix(id, t));
         else apply(data.elemental(node.vertex, t));
       };
-      for (const auto& [kind, out, a, b] : steps)
+      for (Id k = 0; k < steps.size(); ++k)
       {
+        const auto& [kind, out, a, b, phase] = steps[k];
         if (kind == Step::elementalLine)
         {
           const auto [first, current] = lines[a];
@@ -1006,7 +1306,15 @@ namespace Hadron
             const auto apply = [&](const Tensor& m) {
               if (m.size() != volume || line.size() != volume)
                 throw std::invalid_argument("Invalid meson or perambulator shape");
-              pfaffian_detail::multiply(m, line, buffer[out], n);
+              if (prune)
+              {
+                if (plan.graph.multiply(plan.steps[k].value, m, line, buffer[out], n, counts.backward))
+                  ++counts.spinProducts;
+              }
+              else if (spinBlocks && formulas[first].empty() &&
+                  pfaffian_detail::spinMultiply(m, line, buffer[out], n, true))
+                ++counts.spinProducts;
+              else pfaffian_detail::multiply(m, line, buffer[out], n);
             };
             elemental(first, apply);
           };
@@ -1062,10 +1370,70 @@ namespace Hadron
             values[out] = data.currentLoop(j.vertex, j.flavor, times[j.point]);
           else throw std::invalid_argument("Missing disconnected current provider");
         }
+        else if (kind == Step::combine)
+        {
+          buffer[out].resize(volume);
+          const Complex scale(phase[0],phase[1]);
+          for (Id i = 0; i < volume; ++i)
+            buffer[out][i] = buffer[a][i] + scale*buffer[b][i];
+        }
         else if (kind == Step::multiply)
+        {
+          if (prune)
+          {
+            const auto& op = plan.steps[k];
+            if (op.bridge != none)
+            {
+              const auto& node = nodes[bridges[k].node];
+              const auto& p = data.propagator(node.flavor, times[node.point], times[3-node.point]);
+              if (plan.graph.multiply(op.bridge, p, buffer[b], workspace.path, n, counts.backward))
+                ++counts.spinProducts;
+              ++counts.spinBridges;
+            }
+            if (op.useBridge)
+            {
+              const auto& node = nodes[bridges[k].node];
+              const auto& m = data.elemental(node.vertex, times[node.point]);
+              if (plan.graph.multiply(op.value, m, workspace.path, buffer[out], n, counts.backward))
+                ++counts.spinProducts;
+              ++counts.spinPairs;
+            }
+            else if (plan.graph.multiply(op.value, buffer[a], buffer[b], buffer[out], n, counts.backward))
+              ++counts.spinProducts;
+            continue;
+          }
+          if (!bridges.empty() && &steps == &program && bridges[k].node != none)
+          {
+            const auto& node = nodes[bridges[k].node];
+            const int t = times[node.point];
+            if (bridges[k].build)
+            {
+              const auto& p = data.propagator(node.flavor, t, times[3-node.point]);
+              pfaffian_detail::multiply(workspace.check(p), buffer[b], workspace.path, n);
+              ++counts.spinBridges;
+            }
+            if (pfaffian_detail::spinMultiply(data.elemental(node.vertex, t), workspace.path,
+                                              buffer[out], n, true))
+            {
+              ++counts.spinProducts;
+              ++counts.spinPairs;
+              continue;
+            }
+          }
           pfaffian_detail::multiply(buffer[a], buffer[b], buffer[out], n);
+        }
         else if (kind == Step::diagonal)
           for (int i = 0; i < n; ++i) values[out] += buffer[a][i*n+i];
+        else if (prune && plan.steps[k].closure != Blocks::full)
+        {
+          const int modes = n/4;
+          for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+              if (plan.steps[k].closure & (1u << (4*i+j)))
+                for (int r = i*modes; r < (i+1)*modes; ++r)
+                  for (int c = j*modes; c < (j+1)*modes; ++c)
+                    values[out] += buffer[a][r*n+c] * buffer[b][c*n+r];
+        }
         else if (streaming)
           values[out] = Endpoints::traceProduct(buffer[a], buffer[b], n);
         else

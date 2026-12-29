@@ -6,6 +6,9 @@
 #include <datalib/superb/superb_aux.h>
 #include <datalib/superb/pfaffian_baryon_cache.h>
 #include <datalib/graph/corr_pfaffian.h>
+#if defined(SUPERBBLAS_USE_CBLAS) && !defined(SUPERBBLAS_USE_MKL)
+#include <superbblas/cblas.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -81,6 +84,62 @@ namespace Hadron
 
     using Complex = std::complex<double>;
     using Tensor = PfaffianBlocks::Tensor;
+
+    // A bare pion can be a permutation of four dense mode blocks. Check the
+    // actual spin-major matrix, since a projected sum can lose this property.
+    // Leave out unchanged if ordinary dense multiplication is needed.
+    inline bool spinMultiply(const Tensor& a, const Tensor& b, Tensor& out, int n, bool sparseLeft)
+    {
+      if (n <= 0 || n % 4 || n > std::numeric_limits<int>::max() / n ||
+          a.size() != std::size_t(n) * n || b.size() != a.size() || &out == &a || &out == &b)
+        return false;
+      const int modes = n / 4;
+      const auto& sparse = sparseLeft ? a : b;
+      std::array<int, 4> column{-1, -1, -1, -1};
+      std::array<bool, 4> used{};
+      for (int i = 0; i < 4; ++i)
+      {
+        for (int j = 0; j < 4; ++j)
+        {
+          const auto* block = sparse.data() + (i*n + j)*modes;
+          bool active = false;
+          for (int r = 0; r < modes && !active; ++r)
+            for (int k = 0; k < modes; ++k)
+              active |= block[r*n + k] != Complex{};
+          if (!active) continue;
+          if (column[i] != -1 || used[j]) return false;
+          column[i] = j;
+          used[j] = true;
+        }
+        if (column[i] == -1) return false;
+      }
+
+      // Write four disjoint row or column panels directly, with the original
+      // row stride n. The dense operand and result retain all 16 spin blocks.
+      out.resize(a.size());
+      const int rows = sparseLeft ? modes : n, cols = sparseLeft ? n : modes;
+      for (int i = 0; i < 4; ++i)
+      {
+        const int row = i*modes, col = column[i]*modes;
+        const auto* x = a.data() + (sparseLeft ? row*n + col : row);
+        const auto* y = b.data() + (sparseLeft ? col*n : row*n + col);
+        auto* z = out.data() + (sparseLeft ? row*n : col);
+#ifdef SUPERBBLAS_USE_CBLAS
+        const Complex one{1.}, zero{};
+        cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, cols, modes,
+                    &one, x, n, y, n, &zero, z, n);
+#else
+        for (int r = 0; r < rows; ++r)
+        {
+          std::fill_n(z + r*n, cols, Complex{});
+          for (int k = 0; k < modes; ++k)
+            for (int c = 0; c < cols; ++c)
+              z[r*n + c] += x[r*n + k] * y[k*n + c];
+        }
+#endif
+      }
+      return true;
+    }
 
     // One CPU component, lexicographic storage. For a rank-3 tensor we
     // collapse the two spectator indices into j and rotate the new leg
