@@ -369,3 +369,16 @@ records the moved utilities, preserved formats and full validated stack.
 
 [Fresh MPI parscalar validation](docs/reorg/MPI-PARSCALAR-VALIDATION.md) records
 the two-rank builds, numerical checks, XML boundary and retained limitations.
+
+### Conditional sampling of complete three-nucleon networks
+
+The [Lang estimator](include/datalib/superb/pfaffian_baryon_lang.h)
+is optional. Pass a pointer to a PfaffianBaryonBatch::Sampling request
+after Complete::alternatingD0. It contains the draw count, seed, and
+two row-major complex unitary matrices [old,new] for sink and source.
+The other 72 networks retain the original stored tensors. The counts
+report the complete contribution, exact complement, complex standard
+error and selected source modes. One sample fixes a single mode in
+the right square panel and the closure. Its two other source indices
+and all spin labels are summed exactly. Repeated draws use the same
+computed contribution with its multiplicity.

@@ -229,6 +229,14 @@ namespace Hadron::pfaffian_detail::baryon_square
       }
     }
 
+    // Retain the outermost source index l for a conditional sum. This
+    // indexes actual modes. A repeated draw never duplicates a panel.
+    struct Columns
+    {
+      std::vector<int> index;
+      Data values;
+    };
+
     class Evaluator
     {
       const int n, width, ni, nl;
@@ -237,6 +245,8 @@ namespace Hadron::pfaffian_detail::baryon_square
       const Blocks& blocks;
       Data left, right, product, permuted, reversedSource;
       std::array<Data,16> sinkCache;
+      Columns* selected;
+      Data rightSource;
 
       const Data& sinkTransform(int a, int b)
       {
@@ -263,13 +273,31 @@ namespace Hadron::pfaffian_detail::baryon_square
       }
 
     public:
-      Evaluator(int modes, const Z* bs, const Z* bt, const Blocks& p)
-        : n(modes), width(n*n), ni(std::min(n,tileI)), nl(std::min(n,tileL)),
+      Evaluator(int modes, const Z* bs, const Z* bt, const Blocks& p,
+                Columns* columns = nullptr)
+        : n(modes), width(n*n), ni(std::min(n,columns ? 4 : tileI)),
+          nl(columns ? std::min(8,int(columns->index.size())) : std::min(n,tileL)),
           sink(bs), source(bt), blocks(p),
           left(std::size_t(ni)*n*width), right(std::size_t(nl)*n*width),
           product(std::max(std::size_t(ni)*nl*width,std::size_t(panelRows)*n*width)),
-          permuted(std::size_t(ni)*nl*width), reversedSource(reverseAxes(n,source))
-      {}
+          permuted(std::size_t(ni)*nl*width), reversedSource(reverseAxes(n,source)),
+          selected(columns)
+      {
+        if (!selected) return;
+        if (nl < 1 || selected->index.size() > std::size_t(n))
+          throw std::invalid_argument("Invalid number of selected K3,3 columns");
+        selected->values.assign(selected->index.size(),{});
+        rightSource.resize(selected->index.size()*width);
+        int prev = -1;
+        for (std::size_t i = 0; i < selected->index.size(); ++i)
+        {
+          const int l = selected->index[i];
+          if (l <= prev || l >= n)
+            throw std::invalid_argument("Expected increasing source mode indices");
+          std::copy_n(reversedSource.data()+l*width,width,rightSource.data()+i*width);
+          prev = l;
+        }
+      }
 
       Z contract(const Square& key, const Terms& terms, bool verbose)
       {
@@ -295,14 +323,15 @@ namespace Hadron::pfaffian_detail::baryon_square
         Data partial(std::size_t(count)*nl*width), vtile(std::size_t(nl)*width), small(width);
         double panels = seconds(start,Clock::now()), gemm = 0.;
         Z sum{};
-        for (int l0 = 0; l0 < n; l0 += nl)
+        const int columns = selected ? int(selected->index.size()) : n;
+        for (int l0 = 0; l0 < columns; l0 += nl)
         {
-          const int q = std::min(nl,n-l0);
+          const int q = std::min(nl,columns-l0);
           const auto rightStart = Clock::now();
           // R[lj,zt] = sum_u Bt[u,z,l] V_dc[u,t,j]
           // Reversing the first two slots of both the lower sink and
           // the right source contributes two cancelling signs.
-          panel(n,l0,q,reversedSource,vdc,product,right);
+          panel(n,l0,q,selected ? rightSource : reversedSource,vdc,product,right);
           panels += seconds(rightStart,Clock::now());
           for (int i0 = 0; i0 < n; i0 += ni)
           {
@@ -333,10 +362,32 @@ namespace Hadron::pfaffian_detail::baryon_square
           {
             const auto [f,g,h,m,e] = closing;
             const auto& v = sinkTransform(h,m);
+            const auto offset = std::size_t(groups[4*f+g])*n*n*q;
+            if (selected)
+            {
+              // Contract each retained l separately for its sampling
+              // weight and variance. The left panel is now free.
+              for (int col = 0; col < q; ++col)
+              {
+                const int l = selected->index[l0+col];
+                for (int k = 0; k < n; ++k)
+                {
+                  std::copy_n(v.data()+(std::size_t(k)*n+l)*n,n,vtile.data()+k*n);
+                  for (int w = 0; w < n; ++w)
+                    left[w*n+k] = partial[offset+(w*n+k)*q+col];
+                }
+                multiply(false,false,n,n,n,left.data(),vtile.data(),small.data());
+                Z value{};
+                for (int w = 0; w < n; ++w)
+                  for (int y = 0; y < n; ++y)
+                    value += small[w*n+y]*blocks[e][y*n+w];
+                selected->values[l0+col] += weight*value;
+              }
+              continue;
+            }
             for (int k = 0; k < n; ++k)
               std::copy_n(v.data()+(std::size_t(k)*n+l0)*n,q*n,
                           vtile.data()+std::size_t(k)*q*n);
-            const auto offset = std::size_t(groups[4*f+g])*n*n*q;
             multiply(false,false,n,n,n*q,partial.data()+offset,vtile.data(),small.data());
             Z value{};
             for (int w = 0; w < n; ++w)

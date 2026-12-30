@@ -97,6 +97,7 @@ libdatalib_serial_a_SOURCES += lib/baryon_elem_type.cc lib/meson_elem_type.cc li
 nobase_datalibheaders_HEADERS += include/datalib/superb/pfaffian_dense.h \
     include/datalib/superb/pfaffian_baryon_cache.h \
     include/datalib/superb/pfaffian_baryon_square.h \
+    include/datalib/superb/pfaffian_baryon_lang.h \
     include/datalib/superb/pfaffian_baryon_triangle.h \
     include/datalib/superb/pfaffian_baryon_batch.h \
     include/datalib/superb/pfaffian_sum.h \

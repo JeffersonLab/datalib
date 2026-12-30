@@ -2,7 +2,7 @@
 
 #include <datalib/superb/pfaffian_sum.h>
 #include <datalib/superb/pfaffian_baryon_triangle.h>
-#include <datalib/superb/pfaffian_baryon_square.h>
+#include <datalib/superb/pfaffian_baryon_lang.h>
 #include <compare>
 #include <numeric>
 #include <span>
@@ -32,6 +32,7 @@ namespace Hadron
     const bool project;
 
   public:
+    using Sampling = pfaffian_detail::baryon_lang::Request;
     enum class Complete { exact, alternatingD0 };
     struct Stats
     {
@@ -43,6 +44,7 @@ namespace Hadron
     {
       std::size_t transformed = 0, triangles = 0, squareWords = 0;
       double projectionResidual = 0.;
+      pfaffian_detail::baryon_lang::Estimate estimate;
       std::size_t first = 0, second = 0, joins = 0, peakExchange = 0;
     };
 
@@ -631,7 +633,7 @@ namespace Hadron
     // Only the five complete networks share this alternating projection.
     Complex alternatingTotal(const std::vector<Components>& baryons,
                              const std::vector<const Tensor*>& lines,
-                             int m, int n, Counts& counts) const
+                             int m, int n, Counts& counts, const Sampling* sample) const
     {
       namespace square = pfaffian_detail::baryon_square;
       if (rows.size()!=1 || stats.complete!=5 || stats.triples!=77 || n!=4*m ||
@@ -740,6 +742,12 @@ namespace Hadron
         for (int j = 0; j < m; ++j)
           std::copy_n(lines[0]->data()+((i/2*m+j)*n+i%2*m),m,a.data()+j*m);
         ptr[i] = a.data();
+      }
+      if (sample)
+      {
+        counts.estimate = pfaffian_detail::baryon_lang::estimate(
+            m,modes[0].data(),modes[1].data(),ptr,polynomial,common,*sample);
+        return counts.estimate.value;
       }
       return common * square::evaluate(m,modes[0].data(),modes[1].data(),ptr,polynomial);
     }
@@ -965,8 +973,11 @@ namespace Hadron
     // storage must stay valid and immutable for the duration of evaluate.
     template<class Data>
     std::vector<Complex> evaluate(const Times& times, Data& data, Counts* report = nullptr,
-                                  Complete method = Complete::exact) const
+                                  Complete method = Complete::exact,
+                                  const Sampling* sample = nullptr) const
     {
+      if (sample && method != Complete::alternatingD0)
+        throw std::invalid_argument("Lang sampling requires the alternating D0 plan");
       const int n = data.dimension();
       if (times.size() != 2 || n <= 0 || n > std::numeric_limits<int>::max()/n)
         throw std::invalid_argument("Invalid baryon dimension or time binding");
@@ -1143,7 +1154,7 @@ namespace Hadron
       if (!pending.empty()) throw std::logic_error("Incomplete baryon exchange schedule");
       const auto three = evaluateThree(baryons,lines,m,n,counts,method);
       const Complex extra = method == Complete::alternatingD0
-                          ? alternatingTotal(baryons,lines,m,n,counts) : Complex{};
+                          ? alternatingTotal(baryons,lines,m,n,counts,sample) : Complex{};
       std::vector<Complex> result;
       for (const auto& row : rows)
       {
@@ -1156,6 +1167,7 @@ namespace Hadron
           for (int id : p.loops) value *= closed[id];
           sum += weight*value;
         }
+        if (sample) counts.estimate.other = sum.value();
         result.push_back(sum.value()+extra);
       }
       if (report) *report = counts;
