@@ -604,13 +604,11 @@ namespace Hadron
       os << "__" << shortMom(ref_momt);
     }
 
-    // At four ops we start to have choices, so switch to a more generic mode
+    // Four leaves can have different binary coupling trees. Keep the
+    // supplied momentum classes, phases and explicit slot references in
+    // the diagnostic name. The full binary SUNClass key is unchanged.
     if (op.ops.size() > 3)
     {
-      // Need to update this to use reference momentum combinations
-      std::cerr << __func__ << ": op.ops.size()= " << op.ops.size() << " but not implemented for more than 3 ops" << std::endl;
-      exit(1);
-
       for(int i=1; i <= op.ops.size(); ++i)
 	os << "K" << i << "V" << ensemFileName(op.ops[i]);
 

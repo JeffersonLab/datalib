@@ -15,6 +15,8 @@ namespace Hadron
   {
     friend class PfaffianMesonBatch;
     using Id = std::size_t;
+    static constexpr Id maxMesons = PfaffianSum::maxMesons;
+    static constexpr int maxAtPoint = 4;
     using List = std::vector<Id>;
     using Cycles = std::vector<List>;
     using Complex = std::complex<double>;
@@ -97,8 +99,8 @@ namespace Hadron
     {
       const auto& w = factor.word;
       const int n = int(w.vertices.size());
-      if (n < 1 || n > 3 || w.prod.size() != 2*n)
-        throw std::invalid_argument("Endpoint evaluation requires one to three mesons per point");
+      if (n < 1 || n > maxAtPoint || w.prod.size() != 2*n)
+        throw std::invalid_argument("Endpoint evaluation requires one to four mesons per point");
       List ids;
       std::vector<int> slots;
       Flavors flavors;
@@ -123,7 +125,7 @@ namespace Hadron
       // Partial injection q -> bar at this point. Unassigned rows and
       // columns have to connect to another point later. In [bar,q] order
       // each closed cycle contributes -1, independent of its length.
-      std::array<int, 3> next{-1,-1,-1};
+      std::array<int, maxAtPoint> next{};
       const auto choose = [&](auto&& self, int i, unsigned used) -> void {
         if (i < n)
         {
@@ -243,8 +245,8 @@ namespace Hadron
           for (const auto& [signature, states] : *ends[p])
           {
             const Id before = flavors.size();
-            if (before + signature.size() > 6)
-              throw std::invalid_argument("Endpoint evaluation supports up to six mesons");
+            if (before + signature.size() > maxMesons)
+              throw std::invalid_argument("Endpoint evaluation supports up to eight mesons");
             flavors.insert(flavors.end(), signature.begin(), signature.end());
             point.resize(flavors.size(), p);
             groups.push_back(&states);
@@ -256,7 +258,7 @@ namespace Hadron
           return;
         }
         const Id n = flavors.size();
-        std::array<Id,6> next{};
+        std::array<Id,maxMesons> next{};
         const auto connect = [&](auto&& recur, Id i, unsigned used) -> void {
           if (i < n)
           {
@@ -281,7 +283,7 @@ namespace Hadron
               j = next[j];
             } while (j != start);
           }
-          std::array<const List*,6> paths{};
+          std::array<const List*,maxMesons> paths{};
           List product;
           const auto trace = [&](const List& cycle) {
             const auto [it,fresh] = traceIds.try_emplace(cycle, traces.size());
@@ -342,14 +344,14 @@ namespace Hadron
       for (auto it = grouped.begin(); it != grouped.end(); )
       {
         const auto& [paths, local] = it->first;
-        if (paths.size() != 2 || paths.back().size() != 2)
+        // Four mesons also allow (2,2) and (1,2) with a local loop.
+        // Keep their joint weights in the ordinary recurrence.
+        if (paths.size() != 2 || paths.back().size() != 2 ||
+            !local.empty() || paths.front().size() != 1)
         {
           ++it;
           continue;
         }
-        // All three occurrences belong to these two chains.
-        if (!local.empty() || paths.front().size() != 1)
-          throw std::logic_error("Unexpected local loop in two-chain projection");
         Weights table;
         int sign = 1;
         for (const auto& [labels, coeff] : it->second)
@@ -419,7 +421,7 @@ namespace Hadron
     struct Cover
     {
       Cycles cycles;
-      std::array<Id, 6> next{};
+      std::array<Id, maxMesons> next{};
       int sign = 1;
     };
     using Covers = std::vector<Cover>;
@@ -429,8 +431,9 @@ namespace Hadron
     {
       auto [pos, fresh] = layouts.try_emplace(point);
       if (!fresh) return pos->second;
-      std::array<Covers, 64> cache;
-      std::array<bool, 64> ready{};
+      const unsigned all = (1u << point.size()) - 1;
+      std::vector<Covers> cache(all+1);
+      std::vector<bool> ready(all+1);
       cache[0].emplace_back();
       ready[0] = true;
       const auto solve = [&](auto&& self, unsigned mask) -> const Covers& {
@@ -462,7 +465,6 @@ namespace Hadron
         walk(walk, mask ^ (1u << first));
         return cache[mask];
       };
-      const unsigned all = (1u << point.size()) - 1;
       solve(solve, all);
       pos->second = std::move(cache[all]);
       stats.covers += pos->second.size();
@@ -476,7 +478,7 @@ namespace Hadron
                             Id count)
     {
       const Id split = count - tables.back()->begin()->first.size();
-      std::array<Ends, 6> labels;
+      std::array<Ends, maxMesons> labels;
       Flavors required(count - split);
       Coefficient sum;
       const auto assign = [&](auto&& self, Id p, Id offset, Complex weight) -> void {
@@ -505,50 +507,54 @@ namespace Hadron
       return sum.value();
     }
 
-    // Antisymmetrize both triples of open source indices. A term stores
-    // B_i[a_i,b_{pi(i)}] for i=0,1,2 as three matrix IDs and a permutation.
-    // The six spin-mode indices are never expanded into a dense tensor.
-    using Triple = std::array<Id, 3>;
-    using ExteriorKey = std::pair<Triple, Triple>; // ordered matrices, pi
+    // Antisymmetrize both sets of k open source indices. Keep k matrix
+    // IDs and a permutation instead of a tensor of rank 2k in spin-mode space.
+    using ExteriorKey = std::pair<List,List>;
     struct Exterior
     {
       Id tuples = 0;
       std::map<ExteriorKey, FlavorTable> entries;
     };
-    std::map<const Boundary*, Exterior> exterior;
+    std::map<std::pair<const Boundary*,Id>, Exterior> exterior;
 
-    const Exterior& sourceTensor(const Boundary* source)
+    const Exterior& sourceTensor(const Boundary* source, Id k)
     {
-      auto [it, fresh] = exterior.try_emplace(source);
+      auto [it, fresh] = exterior.try_emplace(std::pair{source,k});
       auto& tensor = it->second;
       if (!fresh) return tensor;
       // sigma sends sink q to source bar, tau sends source q to sink bar.
-      // Each covers all three labeled slots even for identical matrices.
-      // The full permutation exchanges two triples, hence the extra minus.
-      constexpr Triple permutations[] = {
-        {0,1,2}, {1,2,0}, {2,0,1}, {0,2,1}, {1,0,2}, {2,1,0}};
+      // The full permutation exchanges two sets of k slots, giving (-1)^k.
+      std::vector<std::pair<List,int>> permutations;
+      List order(k);
+      for (Id i = 0; i < k; ++i) order[i] = i;
+      do
+      {
+        int sign = 1;
+        for (Id i = 0; i < k; ++i)
+          for (Id j = 0; j < i; ++j)
+            if (order[j] > order[i]) sign = -sign;
+        permutations.emplace_back(order,sign);
+      } while (std::next_permutation(order.begin(),order.end()));
       for (const auto& [shape, weights] : group(source))
       {
         const auto& [open, local] = shape;
-        if (open.size() != 3) continue;
+        if (open.size() != k) continue;
         ++tensor.tuples;
-        for (Id s = 0; s < 6; ++s)
-          for (Id t = 0; t < 6; ++t)
+        for (const auto& [sigma,sgnS] : permutations)
+          for (const auto& [tau,sgnT] : permutations)
           {
-            const auto& sigma = permutations[s];
-            const auto& tau = permutations[t];
-            const double sign = (s < 3) == (t < 3) ? -1. : 1.;
-            Triple word, pi;
-            for (Id i = 0; i < 3; ++i)
+            const double sign = (k%2 ? -1. : 1.) * sgnS * sgnT;
+            List word(k), pi(k);
+            for (Id i = 0; i < k; ++i)
             {
               word[i] = open[sigma[i]].front();
               pi[i] = tau[sigma[i]];
             }
             auto& table = tensor.entries[{word, pi}];
-            Flavors exposed(3);
+            Flavors exposed(k);
             for (const auto& [labels, coeff] : weights)
             {
-              for (Id i = 0; i < 3; ++i)
+              for (Id i = 0; i < k; ++i)
               {
                 exposed[i].second = labels[sigma[i]].first;
                 exposed[tau[i]].first = labels[i].second;
@@ -586,11 +592,11 @@ namespace Hadron
         ++stats.exteriorProducts;
         ++stats.joins;
         ++stats.residuals;
-        // Following pi closes the three open source chains through the
+        // Following pi closes the open source chains through the
         // sink. The antisymmetrizer has already supplied all cycle signs.
         const auto& [word, pi] = key;
         List product;
-        unsigned left = 7;
+        unsigned left = (1u << sink.size()) - 1;
         while (left)
         {
           const Id start = std::countr_zero(left);
@@ -614,7 +620,7 @@ namespace Hadron
     }
 
     void recur(const std::vector<const Boundary*>& ends, std::map<List,Coefficient>& row,
-               bool antisymmetric)
+               Id exteriorOrder)
     {
       List point;
       std::vector<const List*> paths, loops;
@@ -626,11 +632,12 @@ namespace Hadron
           {
             const Id before = paths.size(), closed = loops.size();
             const auto& [open, local] = shape;
-            // Six mesons at most, so three open pairs on each side leave
-            // only singleton chains and no local loops.
-            if (antisymmetric && ends.size() == 2 && p == 0 && open.size() == 3)
+            // Only at maximum order must all chains be singletons.
+            // Three exposed chains after one local pairing in a four-meson
+            // endpoint must keep the local factors and use covers().
+            if (exteriorOrder && p == 0 && open.size() == exteriorOrder)
             {
-              contractExterior(open, weights, sourceTensor(ends.back()), row);
+              contractExterior(open, weights, sourceTensor(ends.back(),exteriorOrder), row);
               continue;
             }
             if (ends.size() == 2 && p == 1 && before != open.size()) continue;
@@ -687,7 +694,7 @@ namespace Hadron
         if (corr.endpoints.size() < 2 || corr.endpoints.size() > 3)
           throw std::invalid_argument("Expected two or three endpoints");
         std::vector<const Boundary*> ends;
-        Id maxOrder = 0;
+        Id maxOrder = 0, largestPoint = 0;
         for (const auto& ep : corr.endpoints)
         {
           if (!ep || ep->point != int(ends.size()+1) || ep->factors.empty())
@@ -700,11 +707,15 @@ namespace Hadron
             prepare(*ep, boundary);
           }
           maxOrder += largest;
+          largestPoint = std::max(largestPoint,largest);
           ends.push_back(&boundary);
         }
-        if (maxOrder > 6) throw std::invalid_argument("Expected up to six mesons");
+        if (maxOrder > maxMesons)
+          throw std::invalid_argument("Expected up to eight mesons");
+        const Id exteriorOrder = antisymmetric && ends.size() == 2 && largestPoint >= 3
+                               ? largestPoint : 0;
         std::map<List,Coefficient> coefficients;
-        if (recurrence || antisymmetric) recur(ends, coefficients, antisymmetric);
+        if (recurrence || antisymmetric) recur(ends, coefficients, exteriorOrder);
         else join(ends, coefficients);
         std::set<Id> used;
         auto& row = rows.emplace_back();
@@ -734,6 +745,7 @@ namespace Hadron
     struct Projection
     {
       List outputs;
+      bool fourth = false;
       std::map<Id,Id> prefixes;
 
       void add(Id id, const Formula& formula)
@@ -741,6 +753,7 @@ namespace Hadron
         outputs.push_back(id);
         for (const auto& term : formula)
         {
+          if (term.path.size() == 4) fourth = true;
           for (Id i = 1; i < term.path.size(); ++i)
             prefixes.try_emplace(term.path[i-1], prefixes.size());
           for (const auto& cycle : term.loops)
@@ -750,7 +763,7 @@ namespace Hadron
       }
     };
 
-    // Mirror the (prefix, suffix, triple) sharing in Workspace::project.
+    // Mirror the prefix and suffix sharing in Workspace::project.
     // Every use in every projected sum feeds the same logical product.
     struct ProjectionSpin
     {
@@ -760,6 +773,7 @@ namespace Hadron
       std::map<Id,Id> prefixes;
       std::map<std::pair<Id,Id>,Id> pairs;
       std::map<std::array<Id,3>,Id> triples;
+      std::map<std::array<Id,4>,Id> quads;
 
       void multiply(Id id, const Tensor& a, const Tensor& b, Tensor& out, int n, Id& spins) const
       {
@@ -795,7 +809,7 @@ namespace Hadron
       Data& data;
       int n;
       Id volume;
-      Tensor path, tmp;
+      Tensor path, tmp, fourth;
       std::map<Id, std::pair<int,Tensor>> matrices;
       std::vector<Tensor> pool, source;
       std::vector<Tensor*> projected;
@@ -888,10 +902,9 @@ namespace Hadron
       }
 
       // All projections at one point and one time. Keep U_i = M_i P(t,t)
-      // in the idle path pool. Form each V_jk = U_j M_k once, scatter
-      // its weighted contributions and consume every U_i V_jk before
-      // overwriting V_jk. No collection of pair or triple matrices lives
-      // beyond this call. Return the number of local matrix products.
+      // in the idle path pool. Build V_kl = U_k M_l, then U_j V_kl,
+      // then U_i (U_j V_kl) as needed. Scatter each suffix to all
+      // its consumers before overwriting its buffer.
       Id project(const Projection& plan, int t, std::span<Tensor> outputs, Id* spins = nullptr,
                  const ProjectionSpin* pruning = nullptr)
       {
@@ -917,7 +930,10 @@ namespace Hadron
           for (Id i = 0; i < volume; ++i) result[i] += weight * m[i];
         };
         using Weights = std::vector<std::pair<Id,Complex>>;
-        std::map<std::pair<Id,Id>, std::map<Id,Weights>> suffixes;
+        // Each suffix is live only until its last longer prefix consumes it.
+        // nodes.size() marks a contribution with no additional left factor.
+        using Uses = std::map<Id,Weights>;
+        std::map<std::pair<Id,Id>,std::map<Id,Uses>> suffixes;
         std::map<List,Complex> closed;
         for (Id i = 0; i < plan.outputs.size(); ++i)
         {
@@ -940,9 +956,9 @@ namespace Hadron
             if (k == 1) add(id, weight, check(elemental(ids.front())));
             else
             {
-              // nodes.size() denotes the pair itself, without a prefix.
-              const Id first = k == 3 ? ids[0] : nodes.size();
-              suffixes[{ids[k-2], ids[k-1]}][first].emplace_back(id, weight);
+              const Id middle = k >= 3 ? ids[k-3] : nodes.size();
+              const Id first = k == 4 ? ids[0] : nodes.size();
+              suffixes[{ids[k-2],ids[k-1]}][middle][first].emplace_back(id,weight);
             }
           }
         }
@@ -952,17 +968,28 @@ namespace Hadron
             pruning->multiply(pruning->pairs.at(pair), u(pair.first), check(elemental(pair.second)), path, n, *spins);
           else multiplyBare(u(pair.first), check(elemental(pair.second)), path, false);
           ++products;
-          for (const auto& [first, weights] : uses)
+          for (const auto& [middle, prefixes] : uses)
           {
-            if (first != nodes.size())
+            if (middle != nodes.size())
             {
               if (pruning)
-                pruning->multiply(pruning->triples.at({first,pair.first,pair.second}), u(first), path, tmp, n, *spins);
-              else pfaffian_detail::multiply(u(first), path, tmp, n);
+                pruning->multiply(pruning->triples.at({middle,pair.first,pair.second}), u(middle), path, tmp, n, *spins);
+              else pfaffian_detail::multiply(u(middle), path, tmp, n);
               ++products;
             }
-            for (auto [id, weight] : weights)
-              add(id, weight, first == nodes.size() ? path : tmp);
+            for (const auto& [first, weights] : prefixes)
+            {
+              if (first != nodes.size())
+              {
+                if (pruning)
+                  pruning->multiply(pruning->quads.at({first,middle,pair.first,pair.second}),
+                                    u(first), tmp, fourth, n, *spins);
+                else pfaffian_detail::multiply(u(first), tmp, fourth, n);
+                ++products;
+              }
+              const auto& result = first != nodes.size() ? fourth : middle != nodes.size() ? tmp : path;
+              for (auto [id, weight] : weights) add(id,weight,result);
+            }
           }
         }
         return products;

@@ -76,10 +76,30 @@ Propagators, numerical elementals and gauge fields are supplied at evaluation
 time. The FILEDB build installs `<datalib/superb/pfaffian_sum.h>` for
 consumers using their own SUPERBBLAS build. Prepare one `Hadron::PfaffianSum`
 per correlator for all its time slices. Pure meson sums use products of
-directed traces with up to six occurrences. Baryon pairs with at most
+directed traces with up to eight occurrences. Baryon pairs with at most
 four mesons use `pfaffian_dense.h`. A caller-owned `PfaffianBaryonCache`
 shares bare transformed sinks across sources. Its inputs must stay alive
 and unchanged at stable addresses until the cache is destroyed.
+
+### Shared baryon contractions
+
+Include [pfaffian_baryon_batch.h](include/datalib/superb/pfaffian_baryon_batch.h)
+and prepare `Hadron::PfaffianBaryonBatch batch(map.corrs, map.header)`.
+Use one common time window and call `batch.evaluate(times, data)` for each
+two-point sample. The result follows the input key order. The caller
+applies boundary conditions. Each smeared term may contain one baryon
+per endpoint and up to four mesons total, or two baryons per endpoint
+without mesons. The latter includes direct and exchanged lines.
+
+The provider supplies `dimension()`, `elemental(vertex,time)` and
+`propagator(flavor,tq,tbar)` as for the dense evaluator. For sparse spin
+storage it may supply `baryonBlocks(vertex,time)` returning a map from
+zero-based spin triples to dense row-major mode tensors, with four spins
+and mode varying fastest within each combined index. Return stable
+references to all tensors and maps until evaluation finishes. No tensor
+addresses are retained between samples. Use `batch.statistics()` for
+the compiled plan and pass a `Counts*` as the third argument to
+`evaluate` to count products and live exchange matrices for one sample.
 
 ### Version 3 endpoint maps
 
@@ -143,8 +163,8 @@ The planner enumerates partial matches once per distinct endpoint. It
 sums fully closed terms as scalars and one-open-pair terms as matrices.
 Multi-pair states keep their joint weights. External flavor tests use
 the original labels, with a minus sign per completed fermion loop.
-Two or three points are supported with one to three mesons per point
-and six in total. Any unsmeared current must occupy its own point.
+Two or three points are supported with one to four mesons per point
+and up to eight in total. Any unsmeared current must occupy its own point.
 
 For a single connected insertion between fixed endpoints, the scheduler
 contracts the other matrices once and takes a bilinear trace with each
@@ -179,14 +199,18 @@ when every entry of the table agrees up to one overall sign.
 In recurrence mode `joins` counts nonzero contributions after flavor
 summation. `pairPaths` counts ordered local paths that feed `pairSums`
 projected matrices. Matrix scratch includes those projections. The
-six-meson limit still applies, and the planner materializes the small
-sets of covers. Their count can grow factorially with additional slots.
+planner materializes the covers, whose count can grow factorially.
+For four charged pions on each side, 35 nonempty subsets produce 576
+labeled covers. Two local chains of length two, and a chain of length
+two with a singleton and a local loop, retain their joint weights.
 
 Select `Batch::Strategy::antisymmetric` in the same constructor for an
-alternative treatment of the three open pairs at each end of a two-point
-function. It compiles each source once into signed triples of matrix
+alternative treatment of three or four open pairs at each end of a
+two-point function. At maximum order k the source stores k matrix
 identifiers, a wiring permutation and joint original-flavor weights.
-All other sectors still use the recurrence. The batch chooses cuts of
+The sign for bijections σ and τ is (−1)ᵏ sgn(σ) sgn(τ). Lower orders
+still use the recurrence, including three open chains left after a
+local contraction of a four-meson operator. The batch chooses cuts of
 alternating six-cycles using the frequency of both three-step paths.
 `endpointStats()` counts distinct source tensors, signed terms, retained
 entries, tuple pairs and nonzero products in the five `exterior*` fields.
@@ -223,10 +247,14 @@ across samples and correlators.
 
 `Batch::Strategy::crossTime` has the same interface and time convention
 as `streaming`. It tries a different multiplication order for alternating
-two-, four- and six-cycles. For four-cycles with two adjacent projected
+two-, four-, six- and eight-cycles. For four-cycles with two adjacent projected
 operators, it reuses the ordered product of the two ordinary operators
-and extends it into triples on the cheaper side. Plain four-cycles and
-six-cycles share pairs. The planner may rebuild a pair later in the same
+and extends it into triples on the cheaper side. Plain four-, six-
+and eight-cycles share ordered pairs. An eight-cycle closes two paths
+of length four, each formed from two pairs. For bare eight-cycles the
+planner also tries grouping traces by vertex frequency across lengths
+and measures peak storage with the actual slot allocator.
+The planner may rebuild a pair later in the same
 sample to keep its lifetime short. It accepts a candidate only if it
 reduces the matrix product count without increasing the streaming
 slot bound. Unsupported trace layouts retain the streaming plan.
@@ -252,8 +280,9 @@ reduced blocks, skipped trace closures and scheduled additions.
 `Batch::Strategy::exactFourSpin` also handles bare matrices with exactly
 one active dense block per spin row and column. It can share a dense
 propagator product across a group of bare pairs with a common right
-factor. It reuses the projection scratch buffer for this purpose. Other
-spin patterns fall back to the full matrix multiply. Distillation indices
+factor. It reuses the projection scratch buffer when available. Without
+projections the planner charges one extra slot and checks that it
+fits within the original streaming bound. Other spin patterns fall back to the full matrix multiply. Distillation indices
 are dense throughout. `StreamStats::spinProducts` counts successful panel
 applications across a window, including `spinPairs` for the grouped pairs.
 `spinBridges` counts extra dense products to share their right factors.

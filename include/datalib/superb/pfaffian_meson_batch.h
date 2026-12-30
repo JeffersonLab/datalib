@@ -55,6 +55,7 @@ namespace Hadron
     bool streaming = false, spinBlocks = false, backward = false;
     struct Bridge { Id node = none; bool build = false; };
     std::vector<Bridge> bridges;
+    bool bridgeScratch = false;
     Endpoints::Projection source, sink;
     Id localTracesInBatch = 0;
     std::vector<List> products;
@@ -132,7 +133,7 @@ namespace Hadron
       return cycles;
     }
 
-    // A six-cycle joins length-three paths. A four-cycle after current
+    // Eight-cycles join paths of length four. A four-cycle after current
     // fusion joins length-two paths. Traverse each connected
     // component of these joins before moving on. Short prefixes can span
     // components. Visiting a path's incidence list once keeps this linear.
@@ -282,7 +283,7 @@ namespace Hadron
       std::iota(order.begin(), order.end(), Id(0));
       const Id original = linearize(dag, roots, order, steps);
       Id best = original;
-      for (Id length : {3, 2})
+      for (Id length : {4, 3, 2})
       {
         if (std::none_of(dag.begin(), dag.end(), [=](const Path& p) { return p.length == length; }))
           continue;
@@ -299,7 +300,7 @@ namespace Hadron
         // Process long paths together, then shorter ones. Within each
         // length, close a connected component before opening another.
         List grouped;
-        for (Id n : {3, 2, 1, 0})
+        for (Id n : {4, 3, 2, 1, 0})
         {
           auto subset = roots;
           const auto length = [&](Id i) { return roots[i][0] == none ? 0 : dag[roots[i][0]].length; };
@@ -451,20 +452,23 @@ namespace Hadron
       return plan;
     }
 
-    // A cyclic trace of six has three cuts into triples up to exchange
-    // of the halves. Start by favouring triples common to many cuts.
-    static void cutSixes(const std::vector<List*>& sixes, bool refine)
+    // Score rotations by reuse of both halves. For eight-cycles,
+    // step by two to keep all pairs sink-first in both length-four paths.
+    template<Id Half, Id Stride = 1>
+    static void cutCycles(const std::vector<List*>& cycles, bool refine)
     {
-      if (sixes.empty()) return;
-      using Arc = std::array<Id,3>;
+      if (cycles.empty()) return;
+      using Arc = std::array<Id,Half>;
       const auto arc = [](const List& c, Id i) {
-        return Arc{c[i], c[(i+1)%6], c[(i+2)%6]};
+        Arc path;
+        for (Id j = 0; j < Half; ++j) path[j] = c[(i+j) % (2*Half)];
+        return path;
       };
       std::map<Arc,Id> frequency;
-      for (const auto* c : sixes)
-        for (Id i = 0; i < 6; ++i) ++frequency[arc(*c,i)];
+      for (const auto* c : cycles)
+        for (Id i = 0; i < 2*Half; i += Stride) ++frequency[arc(*c,i)];
       const auto cost = [&](const List& c, Id i) {
-        return 1. / frequency.at(arc(c,i)) + 1. / frequency.at(arc(c,i+3));
+        return 1. / frequency.at(arc(c,i)) + 1. / frequency.at(arc(c,i+Half));
       };
       if (refine)
       {
@@ -472,41 +476,42 @@ namespace Hadron
         // inflate the reuse estimate. Preserve ties and a unit prior.
         auto votes = frequency;
         for (auto& [key, count] : votes) count = 1;
-        for (const auto* c : sixes)
+        for (const auto* c : cycles)
         {
-          const auto best = std::min({cost(*c,0), cost(*c,1), cost(*c,2)});
-          for (Id i = 0; i < 3; ++i)
+          auto best = cost(*c,0);
+          for (Id i = Stride; i < Half; i += Stride) best = std::min(best,cost(*c,i));
+          for (Id i = 0; i < Half; i += Stride)
             if (cost(*c,i) == best)
             {
               ++votes[arc(*c,i)];
-              ++votes[arc(*c,i+3)];
+              ++votes[arc(*c,i+Half)];
             }
         }
         frequency.swap(votes);
       }
-      List offsets(sixes.size());
-      for (Id j = 0; j < sixes.size(); ++j)
+      List offsets(cycles.size());
+      for (Id j = 0; j < cycles.size(); ++j)
       {
-        const auto& c = *sixes[j];
-        for (Id i = 1; i < 3; ++i)
+        const auto& c = *cycles[j];
+        for (Id i = Stride; i < Half; i += Stride)
           if (cost(c,i) < cost(c,offsets[j])) offsets[j] = i;
       }
       if (refine)
       {
         // Remove each choice from the reference counts, then minimize
-        // the actual number of new triples, using popularity for ties.
+        // the actual number of new paths, using popularity for ties.
         std::map<Arc,Id> used;
-        for (Id j = 0; j < sixes.size(); ++j)
-          for (Id k : {0,3}) ++used[arc(*sixes[j],offsets[j]+k)];
+        for (Id j = 0; j < cycles.size(); ++j)
+          for (Id k : {Id(0),Half}) ++used[arc(*cycles[j],offsets[j]+k)];
         for (int pass = 0; pass < 8; ++pass)
         {
           const Id before = used.size();
-          for (Id j = 0; j < sixes.size(); ++j)
+          for (Id j = 0; j < cycles.size(); ++j)
           {
-            const Id index = pass%2 ? sixes.size()-1-j : j;
-            const auto& c = *sixes[index];
+            const Id index = pass%2 ? cycles.size()-1-j : j;
+            const auto& c = *cycles[index];
             auto& offset = offsets[index];
-            for (Id k : {0,3})
+            for (Id k : {Id(0),Half})
             {
               auto it = used.find(arc(c,offset+k));
               if (--it->second == 0) used.erase(it);
@@ -516,20 +521,20 @@ namespace Hadron
               return it == used.end() ? Id(0) : it->second;
             };
             const auto score = [&](Id i) {
-              const Id a = count(i), b = count(i+3);
+              const Id a = count(i), b = count(i+Half);
               return std::pair{(a == 0) + (b == 0), 1./(1+a) + 1./(1+b)};
             };
             offset = 0;
-            for (Id i = 1; i < 3; ++i)
+            for (Id i = Stride; i < Half; i += Stride)
               if (score(i) < score(offset)) offset = i;
-            for (Id k : {0,3}) ++used[arc(c,offset+k)];
+            for (Id k : {Id(0),Half}) ++used[arc(c,offset+k)];
           }
           if (used.size() == before) break;
         }
       }
-      for (Id i = 0; i < sixes.size(); ++i)
+      for (Id i = 0; i < cycles.size(); ++i)
       {
-        auto& c = *sixes[i];
+        auto& c = *cycles[i];
         std::rotate(c.begin(), c.begin()+offsets[i], c.end());
       }
     }
@@ -591,7 +596,10 @@ namespace Hadron
     // finished, so its path buffer is free until another local loop.
     void planBridges()
     {
-      if (!stats.matrixSums || paths >= cross.originalPaths) return;
+      if (paths >= cross.originalPaths) return;
+      // Without local projections the shared product needs its own slot.
+      // Require room for that slot within the original streaming bound.
+      if (!stats.matrixSums && !stats.scalarSums && peak >= cross.originalPeak) return;
       bridges.resize(program.size());
       List bare(peak, none);
       Id start = none, right = none, first = none;
@@ -617,6 +625,7 @@ namespace Hadron
           }
           else
           {
+            bridgeScratch = !stats.matrixSums && !stats.scalarSums;
             bridges[start] = {first,true};
             bridges[k] = {i,false};
           }
@@ -638,16 +647,16 @@ namespace Hadron
       };
       const auto projected = [&](Id i) { return !formulas[i].empty(); };
       std::map<Ends,PairGroup> groups;
-      List twos, fours, sixes;
+      List twos, fours, sixes, eights;
       for (Id i = 0; i < cycles.size(); ++i)
       {
         const auto& c = cycles[i];
-        if (c.size() != 2 && c.size() != 4 && c.size() != 6) return;
+        if (c.size() != 2 && c.size() != 4 && c.size() != 6 && c.size() != 8) return;
         for (Id j = 0; j < c.size(); ++j)
           if (nodes[c[j]].point == nodes[c[(j+1)%c.size()]].point) return;
         if (c.size() == 2) twos.push_back(i);
         else if (std::none_of(c.begin(), c.end(), projected))
-          (c.size() == 4 ? fours : sixes).push_back(i);
+          (c.size() == 4 ? fours : c.size() == 6 ? sixes : eights).push_back(i);
         else
         {
           if (c.size() != 4) return;
@@ -662,11 +671,19 @@ namespace Hadron
         }
       }
 
-      if (groups.empty() && sixes.empty()) return;
+      if (groups.empty() && sixes.empty() && eights.empty()) return;
       if (factor) four.blocks = groups.size();
       std::vector<List*> sixCycles;
       for (Id i : sixes) sixCycles.push_back(&cycles[i]);
-      cutSixes(sixCycles, true);
+      cutCycles<3>(sixCycles, true);
+      std::vector<List*> eightCycles;
+      for (Id i : eights)
+      {
+        auto& c = cycles[i];
+        if (nodes[c[0]].point != 1) std::rotate(c.begin(),c.begin()+1,c.end());
+        eightCycles.push_back(&c);
+      }
+      cutCycles<4,2>(eightCycles, true);
 
       std::vector<Path> dag;
       std::vector<Ends> roots(cycles.size(), Ends{none,none});
@@ -700,7 +717,24 @@ namespace Hadron
         };
         roots[i] = {triple(0),triple(3)};
       }
+      // Reuse ordered pairs across four-, six- and eight-cycles. Each
+      // half of an eight-cycle is a product of two such pairs. Its last
+      // contraction is the bilinear trace of the two halves.
+      std::vector<Ends> links;
+      for (Id i : eights)
+      {
+        const auto& c = cycles[i];
+        const auto half = [&](Id k) {
+          const Id left = pair(c[k],c[k+1]);
+          const Id right = pair(c[k+2],c[k+3]);
+          return join(left,right);
+        };
+        roots[i] = {half(0),half(4)};
+        links.push_back(roots[i]);
+      }
       const auto [plain, rank] = plainOrder(dag, roots, fours, sixes);
+      List longOrder;
+      for (Id k : cluster(dag,links,4)) longOrder.push_back(eights[k]);
 
       // A projected four-cycle can be folded only if it occurs by
       // itself. A spectator trace would be part of the signature too.
@@ -819,9 +853,37 @@ namespace Hadron
           }
         }
         sequence.insert(sequence.end(),plain.begin(),plain.end());
+        sequence.insert(sequence.end(),longOrder.begin(),longOrder.end());
         std::vector<Step> steps;
         const Id high = linearize(trial,roots,sequence,steps);
         auto plan = planStream(steps,high);
+        if (!eights.empty() && groups.empty())
+        {
+          // A rare elemental often fixes a whole momentum orbit. Group
+          // traces by their multiset of vertices, rarest first, across
+          // all lengths so that pairs can die before the last eight-cycle.
+          List frequency(nodes.size());
+          for (const auto& cycle : cycles)
+            for (Id v : cycle) ++frequency[v];
+          auto keys = cycles;
+          const auto less = [&](Id a, Id b) {
+            return std::tuple{frequency[a], nodes[a].point, a}
+                 < std::tuple{frequency[b], nodes[b].point, b};
+          };
+          for (auto& key : keys) std::sort(key.begin(),key.end(),less);
+          std::stable_sort(sequence.begin(),sequence.end(),[&](Id a, Id b) {
+            return std::lexicographical_compare(keys[a].begin(),keys[a].end(),
+                                                keys[b].begin(),keys[b].end(),less);
+          });
+          std::vector<Step> alternative;
+          const Id h = linearize(trial,roots,sequence,alternative);
+          auto candidate = planStream(alternative,h);
+          if (candidate.slots < plan.slots)
+          {
+            steps.swap(alternative);
+            plan = std::move(candidate);
+          }
+        }
         if (plan.slots > limit) return false;
         const Id cubic = trial.size() - combinations.size();
         if (cubic < paths || (cubic == paths && (groupByRight || skipped > four.savedTraces)))
@@ -922,7 +984,7 @@ namespace Hadron
           while (i < 6 && nodes[c[i]].point == int(1+i%2)) ++i;
           if (i == 6) alternating.push_back(&c);
         }
-        cutSixes(alternating, false);
+        cutCycles<3>(alternating, false);
       }
       traces = cycles.size();
       // Only tabulate traces used by a fully translatable product. Other
@@ -996,10 +1058,12 @@ namespace Hadron
     const auto& endpointStats() const { return stats; }
     Id endpointMatrixBound() const
     {
-      // Local path construction uses two work matrices. Closing a cut
-      // against G can reuse one of them after the last matrix is ready.
+      // Local paths use two work matrices. A streaming four-meson
+      // projection has one further output while retaining the suffixes.
+      // A bare bridge with no projections needs its own scratch slot.
       if (!traces) return 0;
-      if (streaming) return source.outputs.size() + (stats.matrixSums || stats.scalarSums ? 2 : 0);
+      if (streaming) return source.outputs.size() + (stats.matrixSums || stats.scalarSums ? 2 : 0)
+                            + (source.fourth || sink.fourth || bridgeScratch ? 1 : 0);
       if (stats.scalarSums || stats.matrixSums) return stats.matrixSums + 2;
       return cuts.empty() ? 0 : 1;
     }
@@ -1160,16 +1224,23 @@ namespace Hadron
             if (k == 1) value = elemental(path.front());
             else
             {
-              if (k != 2 && k != 3) throw std::logic_error("Unexpected projected path length");
+              if (k < 2 || k > 4) throw std::logic_error("Unexpected projected path length");
               const Id j = path[k-2], last = path.back();
               auto [pair,fresh] = ids.pairs.try_emplace(std::pair{j,last});
               if (fresh) pair->second = graph.product(ids.prefixes.at(j), elemental(last));
               value = pair->second;
-              if (k == 3)
+              if (k >= 3)
               {
-                auto [triple,add] = ids.triples.try_emplace(std::array{path[0],j,last});
-                if (add) triple->second = graph.product(ids.prefixes.at(path[0]), value);
+                const Id middle = path[k-3];
+                auto [triple,add] = ids.triples.try_emplace(std::array{middle,j,last});
+                if (add) triple->second = graph.product(ids.prefixes.at(middle), value);
                 value = triple->second;
+              }
+              if (k == 4)
+              {
+                auto [quad,add] = ids.quads.try_emplace(std::array{path[0],path[1],j,last});
+                if (add) quad->second = graph.product(ids.prefixes.at(path[0]),value);
+                value = quad->second;
               }
             }
             auto& total = projected[id];

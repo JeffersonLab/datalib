@@ -96,6 +96,7 @@ AM_CPPFLAGS = @FILEDB_CXXFLAGS@
 libdatalib_serial_a_SOURCES += lib/baryon_elem_type.cc lib/meson_elem_type.cc lib/prop_elem_type.cc lib/unsmeared_genprop4_elem.cc lib/unsmeared_meson_elem.cc lib/unsmeared_twoquark_disco.cc lib/twoquark_gamma_util.cc lib/twoquark_operators_util.cc lib/glueball_elem_type.cc lib/tetraquark_elem_type.cc
 nobase_datalibheaders_HEADERS += include/datalib/superb/pfaffian_dense.h \
     include/datalib/superb/pfaffian_baryon_cache.h \
+    include/datalib/superb/pfaffian_baryon_batch.h \
     include/datalib/superb/pfaffian_sum.h \
     include/datalib/superb/pfaffian_four_cycle.h \
     include/datalib/superb/pfaffian_spin_blocks.h \

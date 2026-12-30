@@ -12,12 +12,15 @@ namespace Hadron
   class PfaffianSum
   {
     friend class PfaffianMesonBatch;
+    friend class PfaffianBaryonBatch;
     friend class PfaffianMesonEndpoints;
     using Complex = std::complex<double>;
     using Tensor = PfaffianBlocks::Tensor;
     using Times = Datalib::Model::Array1dO<int>;
     using Cycle = std::vector<int>;    // oriented sequence of node IDs
     using Product = std::vector<int>;  // sorted multiset of trace IDs
+
+    static constexpr int maxMesons = 8;
 
     // The incoming line ends at this meson's barred slot. The outgoing
     // line starts at its quark slot and carries the converted mass label.
@@ -72,8 +75,8 @@ namespace Hadron
         if (!p.sign) return;
         const auto& w = term.word;
         const int n = int(w.vertices.size());
-        if (n < 1 || n > 6)
-          throw std::invalid_argument("Expected one to six meson vertices");
+        if (n < 1 || n > maxMesons)
+          throw std::invalid_argument("Expected one to eight meson vertices");
         std::vector<int> ids, rows, cols;
         for (const auto& [id, v] : w.vertices)
         {
@@ -89,7 +92,7 @@ namespace Hadron
         int sign = p.sign;
         const auto r = pfaffian_detail::order(rows, p.rows, sign);
         const auto c = pfaffian_detail::order(cols, p.columns, sign);
-        std::array<unsigned, 6> mask{};
+        std::array<unsigned, maxMesons> mask{};
         for (int i = 0; i < n; ++i)
         {
           const auto& allowed = p.allowed_columns.at(r[i]);
@@ -100,7 +103,7 @@ namespace Hadron
 
         // A permutation contributes the product of its cycles. Walk only
         // allowed columns. Its parity is (-1)^(n - number of cycles).
-        std::array<int, 6> perm{};
+        std::array<int, maxMesons> perm{};
         const auto expand = [&](auto&& self, int row, unsigned used) -> void {
           if (row < n)
           {
@@ -163,7 +166,7 @@ namespace Hadron
     }
 
     // Tr(A B) is a bilinear dot product. Split a cycle into two paths of
-    // length <= 3, sharing repeated prefixes within this time slice.
+    // length <= 4, sharing repeated prefixes within this time slice.
     template<class Data>
     Complex evaluateMesons(const Times& times, Data& data) const
     {
