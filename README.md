@@ -88,8 +88,28 @@ and prepare `Hadron::PfaffianBaryonBatch batch(map.corrs, map.header)`.
 Use one common time window and call `batch.evaluate(times, data)` for each
 two-point sample. The result follows the input key order. The caller
 applies boundary conditions. Each smeared term may contain one baryon
-per endpoint and up to four mesons total, or two baryons per endpoint
-without mesons. The latter includes direct and exchanged lines.
+per endpoint and up to four mesons total, or two or three baryons per
+endpoint without mesons. All three cases include quark exchange.
+
+For one or two baryons pass `true` as the third constructor argument
+to antisymmetrize identical-flavor tensor slots. Three baryons always
+use this projection. Every spin and mode index is permuted together.
+For r identical parallel lines the stabilizer contributes a factor 1/r!.
+A repeated identical baryon vanishes before numerical work. The
+[triangle kernel](include/datalib/superb/pfaffian_baryon_triangle.h)
+evaluates all nine lines of a complete three-by-three graph with bounded
+panels. These steps require no symmetry of the supplied tensor entries.
+
+For the rest D0 tritium diagonal only, passing
+`Hadron::PfaffianBaryonBatch::Complete::alternatingD0` as the fourth
+argument of `evaluate` enables an approximation. It projects the complete
+networks onto alternating mode tensors, checks a relative residual below
+10⁻¹¹ and reuses [four-line products](include/datalib/superb/pfaffian_baryon_square.h)
+across spin words. The square evaluator uses 8 × 16 tiles of the free
+mode indices, accumulating each tile into the closing tensor. The
+threshold is a check on tensor entries. It gives
+no error bound for a cancellation-dominated correlation function.
+The default `Complete::exact` keeps the original entries.
 
 The provider supplies `dimension()`, `elemental(vertex,time)` and
 `propagator(flavor,tq,tbar)` as for the dense evaluator. For sparse spin

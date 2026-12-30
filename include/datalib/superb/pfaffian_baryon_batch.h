@@ -1,6 +1,8 @@
 #pragma once
 
 #include <datalib/superb/pfaffian_sum.h>
+#include <datalib/superb/pfaffian_baryon_triangle.h>
+#include <datalib/superb/pfaffian_baryon_square.h>
 #include <compare>
 #include <numeric>
 #include <span>
@@ -10,9 +12,10 @@
 namespace Hadron
 {
   // Batch of smeared two-point functions. A term contains one baryon
-  // on each side with up to four mesons, or two on each side with no
-  // mesons. Each baryon is an ordered three-index tensor. In particular
-  // no antisymmetry of its numerical entries is assumed.
+  // on each side with up to four mesons, or two or three on each side
+  // without mesons. The default contraction treats each baryon as an
+  // ordered tensor. Only the opt-in D0 approximation requires nearly
+  // alternating mode tensors.
   class PfaffianBaryonBatch
   {
     using Complex = std::complex<double>;
@@ -22,16 +25,24 @@ namespace Hadron
     using Triple = std::array<int,3>;
     using List = std::vector<int>;
     static constexpr int none = -1;
-    static constexpr int maxLines = 7;
+    static constexpr int maxLines = 9;
+    using Wiring = std::array<int,maxLines>;
+    using Labels = std::array<char,maxLines>;
+    static constexpr Triple distinct{0,1,2};
+    const bool project;
 
   public:
+    enum class Complete { exact, alternatingD0 };
     struct Stats
     {
       std::size_t layouts = 0, subsets = 0, pairings = 0, products = 0;
+      std::size_t pauli = 0, sectors = 0, representatives = 0, triples = 0, complete = 0;
       std::size_t paths = 0, loops = 0, singles = 0, exchanges = 0, reductions = 0;
     };
     struct Counts
     {
+      std::size_t transformed = 0, triangles = 0, squareWords = 0;
+      double projectionResidual = 0.;
       std::size_t first = 0, second = 0, joins = 0, peakExchange = 0;
     };
 
@@ -41,6 +52,7 @@ namespace Hadron
     {
       Vertex vertex;
       int point;
+      Triple group;
       bool operator==(const Node&) const = default;
     };
     std::vector<Node> nodes;
@@ -78,9 +90,26 @@ namespace Hadron
       return {a.sink,k,a.source,a.dest,a.line[(k+1)%3],a.line[(k+2)%3]};
     }
 
+    struct Three
+    {
+      Triple sink, source;
+      Wiring line, to;
+      auto operator<=>(const Three&) const = default;
+
+      // One row for each sink, with columns in source order.
+      std::array<Triple,3> multiplicities() const
+      {
+        std::array<Triple,3> counts{};
+        for (int i = 0; i < 9; ++i) ++counts[i/3][to[i]/3];
+        return counts;
+      }
+    };
+    std::vector<Three> triples;
+    List activeTriples;
+
     struct Product
     {
-      int single = none, other = none, exchange = none;
+      int single = none, other = none, exchange = none, triple = none;
       List loops;
       auto operator<=>(const Product&) const = default;
     };
@@ -109,6 +138,17 @@ namespace Hadron
       std::map<std::pair<int,int>,int> loopIds, exchangeIds;
       std::map<Attachment,int> singleIds;
       std::map<std::pair<Reduction,int>,int> crossIds;
+
+      std::map<Three,int> threeIds;
+
+      struct Sector
+      {
+        List sink, source, mesons;
+        Masks masks{};
+        Labels flavor{};
+        auto operator<=>(const Sector&) const = default;
+      };
+      std::map<Sector,PfaffianSum::Coefficient> sectors;
 
       explicit Compiler(PfaffianBaryonBatch& batch) : plan(batch) {}
 
@@ -145,11 +185,11 @@ namespace Hadron
         return it->second;
       }
 
-      int node(const Vertex& v, int point)
+      int node(const Vertex& v, int point, Triple group = distinct)
       {
         for (int i = 0; i < int(plan.nodes.size()); ++i)
-          if (plan.nodes[i].point == point && plan.nodes[i].vertex == v) return i;
-        plan.nodes.push_back({v,point});
+          if (plan.nodes[i].point == point && plan.nodes[i].group == group && plan.nodes[i].vertex == v) return i;
+        plan.nodes.push_back({v,point,group});
         return int(plan.nodes.size())-1;
       }
 
@@ -161,22 +201,34 @@ namespace Hadron
       }
 
       using Polynomial = std::map<Product,PfaffianSum::Coefficient>;
-      void collect(const PfaffianTerm& term, const CorrPfaffianHeader& h, Polynomial& row)
+      void collect(const PfaffianTerm& term, const CorrPfaffianHeader& h)
       {
         const auto& w = term.word;
         const auto& pairing = term.pairing;
-        List sink, source, mesons, q, bar, qm, bm;
+        Sector sector;
+        auto& [sink,source,mesons,masks,flavor] = sector;
+        List q, bar, qm, bm;
+        struct Block
+        {
+          int vertex;
+          std::array<char,3> original;
+          Triple slots;
+        };
+        std::array<std::vector<Block>,2> blocks;
+        const auto count = std::count_if(w.vertices.begin(),w.vertices.end(),[](const auto& v) {
+          return v.second.first.type == 'B';
+        });
+        const bool project = plan.project || count == 6;
         for (const auto& [id,entry] : w.vertices)
         {
           const auto& [v,point] = entry;
           if (!v.smearedP || (point != 1 && point != 2) ||
               (v.type != 'M' && v.type != 'B'))
             throw std::invalid_argument("Expected smeared two-point baryons and mesons");
-          const int vertex = node(v,point);
           const auto slots = pfaffian_detail::fieldSlots(w,id,v.type == 'B' ? 3 : 2);
           if (v.type == 'M')
           {
-            mesons.push_back(vertex);
+            mesons.push_back(node(v,point));
             bm.push_back(slots[0]);
             qm.push_back(slots[1]);
           }
@@ -184,24 +236,50 @@ namespace Hadron
           {
             if (v.creation_op != (point == 2))
               throw std::invalid_argument("Expected baryons at sink and antibaryons at source");
-            (v.creation_op ? source : sink).push_back(vertex);
-            auto& ids = v.creation_op ? bar : q;
-            ids.insert(ids.end(),slots.begin(),slots.end());
+            Block block{};
+            Triple group = distinct;
+            for (int i = 0; i < 3; ++i)
+            {
+              block.slots[i] = slots[i];
+              block.original[i] = w.prod[slots[i]].flavor;
+              for (int j = 0; project && j < i; ++j)
+                if (block.original[i] == block.original[j]) group[i] = group[j];
+            }
+            block.vertex = node(v,point,group);
+            blocks[point-1].push_back(block);
+          }
+        }
+        // Moving a complete baryon past another is odd. Sort first,
+        // then let order() include that sign exactly once. Identical
+        // odd operators at one endpoint have zero exterior product.
+        bool duplicate = false;
+        for (int side = 0; side < 2; ++side)
+        {
+          auto& items = blocks[side];
+          const auto key = [](const Block& a) { return std::tie(a.vertex,a.original); };
+          if (project) std::sort(items.begin(),items.end(),[&](const Block& a,const Block& b) {
+            return key(a) < key(b);
+          });
+          for (std::size_t i = 0; i < items.size(); ++i)
+          {
+            if (project && i && key(items[i]) == key(items[i-1])) duplicate = true;
+            const auto& a = items[i];
+            (side ? source : sink).push_back(a.vertex);
+            auto& ids = side ? bar : q;
+            ids.insert(ids.end(),a.slots.begin(),a.slots.end());
           }
         }
         if (sink.size() != source.size() ||
             !((sink.size() == 1 && mesons.size() <= 4) ||
-              (sink.size() == 2 && mesons.empty())))
-          throw std::invalid_argument("Expected one baryon pair with up to four mesons or two bare pairs");
+              ((sink.size() == 2 || sink.size() == 3) && mesons.empty())))
+          throw std::invalid_argument("Expected one baryon pair with up to four mesons or two or three bare pairs");
         if (!pairing.sign) return;
-        const int offset = q.size();
         q.insert(q.end(),qm.begin(),qm.end());
         bar.insert(bar.end(),bm.begin(),bm.end());
         int sign = pairing.sign;
         const auto r = pfaffian_detail::order(q,pairing.rows,sign);
         const auto c = pfaffian_detail::order(bar,pairing.columns,sign);
-        Masks masks{};
-        std::array<char,maxLines> flavor{};
+        if (duplicate) { ++plan.stats.pauli; return; }
         const int n = q.size();
         for (int i = 0; i < n; ++i)
         {
@@ -210,10 +288,69 @@ namespace Hadron
             if (std::binary_search(allowed.begin(),allowed.end(),c[j])) masks[i] |= 1u<<j;
           flavor[i] = pfaffian_detail::lineFlavor(w.prod[q[i]].flavor,h);
         }
+        sectors[sector] += double(sign)*term.weight;
+      }
+
+      // Quotient by independent permutations of equal-flavor slots at
+      // each vertex. Ordered images AND ordered preimages pick exactly
+      // one representative. A bundle of r parallel identical lines has
+      // a diagonal S_r stabilizer, so divide the projected tensors by r!.
+      int stabilizer(const Sector& s, const Permutation& p, int n) const
+      {
+        Wiring inverse;
+        for (int i = 0; i < n; ++i) inverse[p.to[i]] = i;
+        int divisor = 1;
+        for (int side = 0; side < 2; ++side)
+        {
+          const auto& ends = side ? s.source : s.sink;
+          const auto& image = side ? inverse : p.to;
+          for (int v = 0; v < int(ends.size()); ++v)
+          {
+            const auto& group = plan.nodes[ends[v]].group;
+            for (int i = 1; i < 3; ++i)
+            {
+              const int a = image[3*v+i];
+              int same = 1;
+              for (int j = 0; j < i; ++j)
+                if (group[i] == group[j])
+                {
+                  const int b = image[3*v+j];
+                  if (a < b) return 0;
+                  if (!side && a < int(3*s.source.size()) && a/3 == b/3) ++same;
+                }
+              divisor *= same;
+            }
+          }
+        }
+        return divisor;
+      }
+
+      void reduce(const Sector& sector, Complex weight, Polynomial& row)
+      {
+        const auto& [sink,source,mesons,masks,flavor] = sector;
+        const int offset = 3*sink.size(), n = offset+mesons.size();
+        ++plan.stats.sectors;
         for (const auto& perm : expand(masks,n))
         {
           ++plan.stats.pairings;
+          const int divisor = stabilizer(sector,perm,n);
+          if (!divisor) continue;
+          ++plan.stats.representatives;
+          const Complex factor = weight * (double(perm.sign)/divisor);
           Product product;
+          if (sink.size() == 3)
+          {
+            Three t;
+            std::copy_n(sink.begin(),3,t.sink.begin());
+            std::copy_n(source.begin(),3,t.source.begin());
+            t.to = perm.to;
+            for (int i = 0; i < n; ++i) t.line[i] = path({flavor[i],1,2,none,none});
+            auto [it,added] = threeIds.try_emplace(t,threeIds.size());
+            if (added) plan.triples.push_back(t);
+            product.triple = it->second;
+            row[product] += factor;
+            continue;
+          }
           unsigned left = (1u<<mesons.size())-1;
           const auto point = [&](int j) { return plan.nodes[mesons[j-offset]].point; };
           // Walk to an antiquark slot of a source baryon, or back to
@@ -298,7 +435,7 @@ namespace Hadron
             product.loops.push_back(it->second);
           }
           std::sort(product.loops.begin(),product.loops.end());
-          row[product] += double(sign*perm.sign) * term.weight;
+          row[product] += factor;
         }
       }
 
@@ -308,10 +445,12 @@ namespace Hadron
         // can choose any free axis. Prefer a pair already needed by
         // exchange, then the most frequent pair across all source keys.
         std::vector<bool> single(singleIds.size()), exchange(exchangeIds.size());
+        std::vector<bool> triple(threeIds.size());
         std::vector<bool> loop(plan.loops.size()), line(plan.paths.size()), baryon(plan.nodes.size());
         for (const auto& row : plan.rows)
           for (const auto& [p,w] : row)
           {
+            if (p.triple != none) triple[p.triple] = true;
             if (p.single != none) single[p.single] = true;
             if (p.other != none) single[p.other] = true;
             if (p.exchange != none) exchange[p.exchange] = true;
@@ -346,6 +485,18 @@ namespace Hadron
           }
         // Propagate demand back through the path DAG. A cancelled
         // subexpression must not trigger additional database reads.
+        for (int i = 0; i < int(triple.size()); ++i)
+          if (triple[i])
+          {
+            plan.activeTriples.push_back(i);
+            const auto& t = plan.triples[i];
+            for (int v : t.sink) baryon[v] = true;
+            for (int v : t.source) baryon[v] = true;
+            for (int id : t.line) line[id] = true;
+            if (isComplete(t))
+              ++plan.stats.complete;
+          }
+        plan.stats.triples = plan.activeTriples.size();
         for (const auto& [r,use] : plan.work)
         {
           baryon[r.sink] = baryon[r.source] = true;
@@ -426,16 +577,378 @@ namespace Hadron
       return sum;
     }
 
+    static bool isComplete(const Three& t)
+    {
+      const auto a = t.multiplicities();
+      return std::all_of(a.begin(),a.end(),[](Triple row){return row==Triple{1,1,1};});
+    }
+
+    static int parity(Triple p) { return p[1] == (p[0]+1)%3 ? 1 : -1; }
+
+    // Each row permutation acts on three alternating source tensors,
+    // and each column permutation on three alternating sinks. A word
+    // fixed by an odd action is identically zero.
+    static std::pair<Wiring,int> canonicalSpinWord(const Wiring& w)
+    {
+      Wiring best = w;
+      int sign = 1;
+      Triple i = distinct;
+      do
+      {
+        Triple j = distinct;
+        do
+        {
+          Wiring r;
+          for (int k = 0; k < 9; ++k) r[k] = w[3*i[k/3]+j[k%3]];
+          const int p = parity(i)*parity(j);
+          if (r < best) { best = r; sign = p; }
+          if (r == best && sign != p) sign = 0;
+        } while (std::next_permutation(j.begin(),j.end()));
+      } while (std::next_permutation(i.begin(),i.end()));
+      return {best,sign};
+    }
+
+    // Form the alternating projection on modes only. Write each orbit
+    // from one value so permuted entries have exactly opposite signs.
+    static Tensor alternatingModes(const Tensor& t, int m)
+    {
+      Tensor out(t.size());
+      const auto at = [m](int x,int y,int z) { return (x*m+y)*m+z; };
+      for (int i = 0; i < m; ++i)
+        for (int j = i+1; j < m; ++j)
+          for (int k = j+1; k < m; ++k)
+          {
+            const auto z = (t[at(i,j,k)]+t[at(j,k,i)]+t[at(k,i,j)]-
+                            t[at(j,i,k)]-t[at(k,j,i)]-t[at(i,k,j)])/6.;
+            out[at(i,j,k)] = out[at(j,k,i)] = out[at(k,i,j)] = z;
+            out[at(j,i,k)] = out[at(k,j,i)] = out[at(i,k,j)] = -z;
+          }
+      return out;
+    }
+
+    // Opt-in approximation for the rest G1g D0 tritium diagonal. The
+    // 72 networks with a multiple edge still use the original blocks.
+    // Only the five complete networks share this alternating projection.
+    Complex alternatingTotal(const std::vector<Components>& baryons,
+                             const std::vector<const Tensor*>& lines,
+                             int m, int n, Counts& counts) const
+    {
+      namespace square = pfaffian_detail::baryon_square;
+      if (rows.size()!=1 || stats.complete!=5 || stats.triples!=77 || n!=4*m ||
+          paths.size()!=1 || paths[0].flavor!='l' || stats.products!=stats.triples)
+        throw std::invalid_argument("Alternating D0 requires the light rest tritium diagonal");
+
+      // For the projected spin-up proton, spin 001 has coefficient
+      // -sqrt(2) at the sink and +sqrt(2) at the source. Include this
+      // scale (and its phase) in the reference tensor at each end.
+      std::array<Tensor,2> modes;
+      for (int v : activeBaryons)
+      {
+        const auto& node = nodes[v];
+        const auto& op = node.vertex;
+        if (op.name!="NucleonMG1g1MxD0J0S_J1o2_G1g1" ||
+            op.mom.size()!=3 || op.mom[0] || op.mom[1] || op.mom[2])
+          throw std::invalid_argument("Alternating D0 requires nucleons at rest");
+        if (op.row!=1 || op.twoI_z!=1) continue;
+        for (const auto& b : baryons[v])
+          if (b.spin == Triple{0,0,1})
+            modes[node.point-1] = alternatingModes(*b.tensor,m);
+      }
+
+      // Extract the integral spin multipliers on the alternating
+      // subspace. Validate EVERY mode against the fitted component.
+      std::map<int,std::vector<std::pair<Triple,int>>> spin;
+      for (int v : activeBaryons)
+      {
+        const auto& a = modes[nodes[v].point-1];
+        if (a.empty()) throw std::invalid_argument("Missing D0 reference component");
+        const auto k = std::max_element(a.begin(),a.end(),[](Complex x,Complex y) {
+          return std::norm(x)<std::norm(y);
+        })-a.begin();
+        if (!(std::abs(a[k])>0)) throw std::invalid_argument("Null D0 reference component");
+        for (const auto& b : baryons[v])
+        {
+          const auto& t = *b.tensor;
+          const double scale = std::round((t[k]/a[k]).real());
+          if (!(std::abs(scale)<=2.) || *std::max_element(b.spin.begin(),b.spin.end())>1)
+            throw std::invalid_argument("Unexpected D0 spin component");
+          double delta = 0.;
+          for (std::size_t i = 0; i < a.size(); ++i)
+          {
+            const double error = std::norm(t[i]-scale*a[i]);
+            if (!std::isfinite(error)) throw std::invalid_argument("Nonfinite D0 residual");
+            delta = std::max(delta,error);
+          }
+          counts.projectionResidual = std::max(counts.projectionResidual,std::sqrt(delta)/std::abs(a[k]));
+          if (scale) spin[v].push_back({b.spin,int(scale)});
+        }
+      }
+      if (!(counts.projectionResidual < 1.e-11))
+        throw std::invalid_argument("D0 projection residual too large, use --slot-baryons");
+
+      std::map<Wiring,int> weights;
+      Complex common{};
+      for (const auto& [product,weight] : rows.front())
+      {
+        const auto& t = triples.at(product.triple);
+        if (!isComplete(t)) continue;
+        if (common == Complex{}) common = weight;
+        const int ratio = weight == common ? 1 : -1;
+        if (weight != double(ratio)*common)
+          throw std::invalid_argument("Expected a common signed tritium projection coefficient");
+        std::array<Triple,3> si{},sj{};
+        for (int k = 0; k < 9; ++k)
+        {
+          si[k/3][t.to[k]/3] = k%3;
+          sj[t.to[k]/3][k/3] = t.to[k]%3;
+        }
+        int initial = ratio;
+        for (int i = 0; i < 3; ++i) initial *= parity(si[i])*parity(sj[i]);
+        std::array<Triple,6> selected;
+        const auto rec = [&](auto&& self,int k,int factor) -> void {
+          if (k < 6)
+          {
+            const int v = k<3 ? t.sink[k] : t.source[k-3];
+            for (const auto& [s,c] : spin.at(v))
+            {
+              selected[k] = s;
+              self(self,k+1,factor*c);
+            }
+            return;
+          }
+          Wiring w;
+          for (int l = 0; l < 9; ++l)
+          {
+            const int r = l/3, c = l%3;
+            w[l] = 2*selected[r][si[r][c]]+selected[c+3][sj[c][r]];
+          }
+          auto [canonical,sign] = canonicalSpinWord(w);
+          weights[canonical] += factor*sign;
+        };
+        rec(rec,0,initial);
+      }
+      square::Poly polynomial;
+      for (const auto& [w,c] : weights)
+        if (c) polynomial.emplace(w,double(c));
+      counts.squareWords = polynomial.size();
+      std::array<Tensor,4> blocks;
+      square::Blocks ptr;
+      for (int i = 0; i < 4; ++i)
+      {
+        auto& a = blocks[i];
+        a.resize(m*m);
+        for (int j = 0; j < m; ++j)
+          std::copy_n(lines[0]->data()+((i/2*m+j)*n+i%2*m),m,a.data()+j*m);
+        ptr[i] = a.data();
+      }
+      return common * square::evaluate(m,modes[0].data(),modes[1].data(),ptr,polynomial);
+    }
+
+    // Absorb all three propagators into each sink once per source spin
+    // tuple. The remaining network consists entirely of dense m-mode
+    // bonds. Its multiplicities determine the contraction order.
+    std::vector<Complex> evaluateThree(const std::vector<Components>& baryons,
+                                       const std::vector<const Tensor*>& lines,
+                                       int m, int n, Counts& counts, Complete method) const
+    {
+      std::vector<Complex> values(triples.size());
+      if (activeTriples.empty()) return values;
+      const std::size_t cube = std::size_t(m)*m*m;
+      using Transform = std::tuple<int,Triple,Triple>;
+      std::map<Transform,Tensor> transformed;
+      Tensor left(cube),right(cube);
+      const auto dress = [&](int id, Triple paths, Triple spins) -> const Tensor& {
+        auto [it,fresh] = transformed.try_emplace({id,paths,spins});
+        if (!fresh) return it->second;
+        ++counts.transformed;
+        auto& out = it->second;
+        out.resize(cube);
+        for (const auto& [spin,t] : baryons[id])
+        {
+          const auto panel = [&](int i) {
+            return lines[paths[i]]->data() + (spin[i]*n+spins[i])*m;
+          };
+          gemm(true,m*m,m,m,t->data(),panel(0),n,left.data(),m);
+          gemm(true,m*m,m,m,left.data(),panel(1),n,right.data(),m);
+          gemm(true,m*m,m,m,right.data(),panel(2),n,out.data(),m,true);
+          ++counts.first;
+          ++counts.second;
+          ++counts.joins;
+        }
+        return out;
+      };
+      // Reuse each two-line contraction over all networks and spin
+      // assignments which need it. Its first free index is on the source.
+      using Join = std::tuple<const Tensor*,Triple,const Tensor*,Triple>;
+      std::map<Join,Tensor> pairs;
+      std::map<Join,Complex> direct;
+      std::array<Tensor,6> scratch;
+      Tensor product(m*m);
+      for (int id : activeTriples)
+      {
+        const auto& t = triples[id];
+        if (method == Complete::alternatingD0 && isComplete(t)) continue;
+        const auto mult = t.multiplicities();
+        Triple matched{-1,-1,-1};
+        int numPairs = 0, hub = none, hubSource = 3;
+        Triple freeSlot{}, next{};
+        std::array<Triple,3> si{}, sj{}, link{};
+        for (int i = 0; i < 3; ++i)
+        {
+          for (int a = 0; a < 3; ++a)
+          {
+            link[i][a] = t.line[3*i+a];
+            const int j = t.to[3*i+a]/3;
+            if (mult[i][j] >= 2) matched[i] = j;
+          }
+          const int j = matched[i];
+          if (j < 0) { hub = i; continue; }
+          hubSource -= j;
+          int pos = 0;
+          for (int a = 0; a < 3; ++a)
+          {
+            const int dest = t.to[3*i+a];
+            if (dest/3 == j)
+            {
+              si[i][pos] = a;
+              sj[i][pos++] = dest%3;
+            }
+            else freeSlot[i] = a;
+          }
+          if (pos == 2)
+          {
+            ++numPairs;
+            si[i][2] = freeSlot[i];
+            sj[i][2] = 3-sj[i][0]-sj[i][1];
+            const int to = t.to[3*i+freeSlot[i]]/3;
+            for (int k = 0; k < 3; ++k)
+              if (mult[k][to] == 2) next[i] = k;
+          }
+        }
+        const bool complete = hub != none && numPairs == 0;
+        if (complete)
+          for (int i = 0; i < 3; ++i)
+            for (int a = 0; a < 3; ++a)
+            {
+              const int j = t.to[3*i+a];
+              si[i][j/3] = a;
+              sj[j/3][i] = j%3;
+            }
+        PfaffianSum::Coefficient sum;
+        for (const auto& x : baryons[t.source[0]])
+          for (const auto& y : baryons[t.source[1]])
+            for (const auto& z : baryons[t.source[2]])
+            {
+              const Component* src[] = {&x,&y,&z};
+              std::array<const Tensor*,3> h{},r{};
+              for (int i = 0; i < 3; ++i)
+              {
+                Triple spins;
+                for (int a = 0; a < 3; ++a)
+                {
+                  const int j = t.to[3*i+a];
+                  spins[a] = src[j/3]->spin[j%3];
+                }
+                h[i] = &dress(t.sink[i],link[i],spins);
+              }
+              if (complete)
+              {
+                std::array<const Complex*,3> a,b;
+                for (int i = 0; i < 3; ++i)
+                {
+                  a[i] = orient(*h[i],si[i],m,scratch[i]);
+                  b[i] = orient(*src[i]->tensor,sj[i],m,scratch[3+i]);
+                }
+                sum += pfaffian_detail::baryonTriangle(m,a,b);
+                ++counts.triangles;
+                continue;
+              }
+              Complex factor{1.};
+              int first = none;
+              for (int i = 0; i < 3; ++i)
+              {
+                const int j = matched[i];
+                if (j < 0) continue;
+                const auto* s = src[j]->tensor;
+                const Join key{h[i],si[i],s,sj[i]};
+                if (mult[i][j] == 3)
+                {
+                  auto [it,add] = direct.try_emplace(key);
+                  if (add)
+                  {
+                    const auto* other = orient(*s,sj[i],m,scratch[1]);
+                    it->second = std::inner_product(h[i]->begin(),h[i]->end(),other,Complex{});
+                  }
+                  factor *= it->second;
+                }
+                else
+                {
+                  first = i;
+                  auto [it,add] = pairs.try_emplace(key);
+                  if (add)
+                  {
+                    it->second.resize(m*m);
+                    const auto* a = orient(*h[i],si[i],m,scratch[0]);
+                    const auto* b = orient(*s,sj[i],m,scratch[1]);
+                    gemm(true,m,m,m*m,b,a,m,it->second.data(),m);
+                    ++counts.joins;
+                  }
+                  r[i] = &it->second;
+                }
+              }
+              if (hub != none)
+              {
+                // The two double edges give effective paths between
+                // the unmatched sink and source. Close the bare third
+                // leg in a dot product after the two transforms.
+                const int i = (hub+1)%3, j = (hub+2)%3;
+                Triple axes, other;
+                for (int a = 0; a < 3; ++a)
+                {
+                  const int to = t.to[3*hub+a];
+                  if (to/3 == matched[i]) axes[0] = a;
+                  else if (to/3 == matched[j]) axes[1] = a;
+                  else { axes[2] = a; other[0] = to%3; }
+                }
+                other[1] = t.to[3*i+freeSlot[i]]%3;
+                other[2] = t.to[3*j+freeSlot[j]]%3;
+                const auto* s = orient(*h[hub],axes,m,scratch[0]);
+                const auto* v = orient(*src[hubSource]->tensor,other,m,scratch[1]);
+                gemm(true,m*m,m,m,s,r[i]->data(),m,left.data(),m);
+                gemm(true,m*m,m,m,left.data(),r[j]->data(),m,right.data(),m);
+                ++counts.first;
+                ++counts.second;
+                factor *= std::inner_product(right.begin(),right.end(),v,Complex{});
+              }
+              else if (numPairs == 2)
+                factor *= trace(*r[first],*r[next[first]],m);
+              else if (numPairs == 3)
+              {
+                const int j = next[first];
+                gemm(false,m,m,m,r[first]->data(),r[j]->data(),m,product.data(),m);
+                factor *= trace(product,*r[next[j]],m);
+              }
+              sum += factor;
+            }
+        values[id] = sum.value();
+      }
+      return values;
+    }
+
   public:
     explicit PfaffianBaryonBatch(std::span<const PfaffianCorrelator> corrs,
-                                 const CorrPfaffianHeader& h)
+                                 const CorrPfaffianHeader& h, bool projectSlots = false)
+      : project(projectSlots)
     {
       if (corrs.empty()) throw std::invalid_argument("Empty baryon batch");
       Compiler compiler(*this);
       for (const auto& corr : corrs)
       {
         Compiler::Polynomial row;
-        forEachPfaffianTerm(corr,[&](const PfaffianTerm& term) { compiler.collect(term,h,row); });
+        compiler.sectors.clear();
+        forEachPfaffianTerm(corr,[&](const PfaffianTerm& term) { compiler.collect(term,h); });
+        for (const auto& [sector,c] : compiler.sectors)
+          if (c.value() != Complex{}) compiler.reduce(sector,c.value(),row);
         auto& out = rows.emplace_back();
         for (const auto& [product,sum] : row)
           if (sum.value() != Complex{}) out.emplace_back(product,sum.value());
@@ -451,7 +964,8 @@ namespace Hadron
     // a single dense tensor over combined spin-mode indices. Returned
     // storage must stay valid and immutable for the duration of evaluate.
     template<class Data>
-    std::vector<Complex> evaluate(const Times& times, Data& data, Counts* report = nullptr) const
+    std::vector<Complex> evaluate(const Times& times, Data& data, Counts* report = nullptr,
+                                  Complete method = Complete::exact) const
     {
       const int n = data.dimension();
       if (times.size() != 2 || n <= 0 || n > std::numeric_limits<int>::max()/n)
@@ -478,19 +992,42 @@ namespace Hadron
         return matrix(data.elemental(v.vertex,times[v.point]));
       };
       std::vector<Components> baryons(nodes.size());
+      std::vector<std::map<Triple,Tensor>> projected(nodes.size());
+      Tensor permuted;
       for (int id : activeBaryons)
       {
-        const auto& [v,pt] = nodes[id];
+        const auto& [v,pt,group] = nodes[id];
         const auto add = [&](Triple spin, const Tensor& t) {
           if (t.size() != cube || std::any_of(spin.begin(),spin.end(),
                          [&](int s) { return s < 0 || s >= spins; }))
             throw std::invalid_argument("Invalid baryon spin-mode block");
-          baryons[id].push_back({spin,&t});
+          if (group == distinct) { baryons[id].push_back({spin,&t}); return; }
+          // Apply the same permutation to spin and mode. This is an
+          // explicit sum, valid even for non-alternating input tensors.
+          Triple axes = distinct;
+          do
+          {
+            if (group[axes[0]] != group[0] || group[axes[1]] != group[1] ||
+                group[axes[2]] != group[2]) continue;
+            const Triple out{spin[axes[0]],spin[axes[1]],spin[axes[2]]};
+            auto& dst = projected[id][out];
+            dst.resize(cube);
+            const auto* src = orient(t,axes,m,permuted);
+            if (axes[1] == (axes[0]+1)%3)
+              for (std::size_t i = 0; i < cube; ++i) dst[i] += src[i];
+            else
+              for (std::size_t i = 0; i < cube; ++i) dst[i] -= src[i];
+          } while (std::next_permutation(axes.begin(),axes.end()));
         };
         if constexpr (split)
           for (const auto& [spin,t] : data.baryonBlocks(v,times[pt])) add(spin,t);
         else add({0,0,0},data.elemental(v,times[pt]));
+        for (const auto& [spin,t] : projected[id])
+          if (std::any_of(t.begin(),t.end(),[](Complex x){return x != Complex{};}))
+            baryons[id].push_back({spin,&t});
       }
+
+      Tensor{}.swap(permuted);
 
       // Suffixes precede their consumers. Each P M product is also
       // shared across distinct suffixes. Bare lines stay in the provider.
@@ -604,18 +1141,22 @@ namespace Hadron
         begin = end;
       }
       if (!pending.empty()) throw std::logic_error("Incomplete baryon exchange schedule");
+      const auto three = evaluateThree(baryons,lines,m,n,counts,method);
+      const Complex extra = method == Complete::alternatingD0
+                          ? alternatingTotal(baryons,lines,m,n,counts) : Complex{};
       std::vector<Complex> result;
       for (const auto& row : rows)
       {
         PfaffianSum::Coefficient sum;
         for (const auto& [p,weight] : row)
         {
-          Complex value = p.exchange == none ? singles[p.single] : exchanges[p.exchange];
+          Complex value = p.triple != none ? three[p.triple] :
+                          p.exchange == none ? singles[p.single] : exchanges[p.exchange];
           if (p.other != none) value *= singles[p.other];
           for (int id : p.loops) value *= closed[id];
           sum += weight*value;
         }
-        result.push_back(sum.value());
+        result.push_back(sum.value()+extra);
       }
       if (report) *report = counts;
       return result;
