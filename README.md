@@ -393,3 +393,19 @@ group has 15 modes. The group allocation uses its proposal mass.
 The estimate uses inverse inclusion weights with a finite population
 correction to the variance. `Estimate::groups[0]` is the exact prefix.
 Omitting both settings retains sampling with replacement.
+
+For propagated stratification, set `Sampling::pilotModes` to a
+dimension k between 3 and N − 1 to estimate the within-group variance.
+For each candidate source column, the pilot evaluates the same square
+plan on k selected modes at each end. Allocation blends normalized
+group variance times population squared with normalized squared
+proposal mass. The 128-mode tritium test uses k = 18. The pilot is
+additional work and leaves the full draw count unchanged.
+
+Set `Sampling::pilotControl` to reuse the pilot as a control variate.
+This requires a nonempty exact prefix. Only exact prefix values fit
+the coefficient. The tail uses the known pilot sum plus the expanded
+sample of residuals. `Estimate::pilot` holds all pilot values and
+`Estimate::control` is the complex coefficient. The standard error
+uses the within-group residual variance. Both pilot options default
+to off.

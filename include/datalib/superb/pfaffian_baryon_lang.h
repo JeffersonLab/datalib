@@ -3,6 +3,7 @@
 #include <random>
 #include <numeric>
 #include <cstdint>
+#include <chrono>
 
 namespace Hadron::pfaffian_detail::baryon_lang
 {
@@ -64,11 +65,17 @@ namespace Hadron::pfaffian_detail::baryon_lang
     Data sink, source;
     bool propagated = false;
     int exactModes = 0, strata = 0;
+    int pilotModes = 0;
+    bool pilotControl = false;
 
     void validate(int n) const
     {
       if (draws < 2)
         throw std::invalid_argument("Lang error estimation requires at least two draws");
+      if (pilotModes && (!propagated || strata <= 0 || pilotModes < 3 || pilotModes >= n))
+        throw std::invalid_argument("Lang pilot requires propagated strata and 3 <= pilot_modes < modes");
+      if (pilotControl && (!pilotModes || exactModes <= 0))
+        throw std::invalid_argument("Lang pilot control requires a pilot and a nonempty exact prefix");
       if (strata == 0 && exactModes == 0) return; // IID, with replacement
       if (strata <= 0 || exactModes < 0 || draws > n || strata > (draws-exactModes)/2)
         throw std::invalid_argument(
@@ -80,6 +87,8 @@ namespace Hadron::pfaffian_detail::baryon_lang
   {
     int population = 0;
     std::vector<int> sample;
+    Z pilotTotal{};
+    double pilotVariance = 0.;
     double inclusion() const { return double(sample.size())/population; }
   };
 
@@ -91,13 +100,17 @@ namespace Hadron::pfaffian_detail::baryon_lang
     std::vector<int> multiplicity;
     Data contribution;
     std::vector<Stratum> groups; // Empty for IID. Group 0 is the exact prefix.
+    Data pilot;
+    Z control{};
+    double pilotSeconds = 0.;
   };
 
   // Source-only sampling marginalizes two legs of a triple drawn
   // proportionally to |Bt|. An experimental alternative uses a proxy
   // for the three propagated sink baryons. Neither changes the spin
   // polynomial or any value at a selected mode.
-  inline std::vector<double> probabilities(int n, const Local& local, bool propagated)
+  inline std::vector<double> probabilities(int n, const Local& local, bool propagated,
+                                           std::vector<double>* pairs = nullptr)
   {
     std::vector<double> p(n);
     if (propagated)
@@ -109,6 +122,15 @@ namespace Hadron::pfaffian_detail::baryon_lang
       const auto tmp = sq::detail::transform(n,local.sink.data(),a.data(),a.data(),true);
       multiply(false,false,n*n,n,n,tmp.data(),a.data(),v.data());
       for (std::size_t i = 0; i < v.size(); ++i) p[i%n] += std::norm(v[i]);
+      if (pairs)
+      {
+        // For fixed source l, rank partners i by sum_j |F[i,j,l]|^2.
+        pairs->assign(n*n,0.);
+        for (int i = 0; i < n; ++i)
+          for (int j = 0; j < n; ++j)
+            for (int l = 0; l < n; ++l)
+              (*pairs)[i*n+l] += std::norm(v[(i*n+j)*n+l]);
+      }
       const double scale = *std::max_element(p.begin(),p.end());
       if (!(scale > 0.) || !std::isfinite(scale))
         throw std::invalid_argument("Null or nonfinite propagated Lang weights");
@@ -129,20 +151,76 @@ namespace Hadron::pfaffian_detail::baryon_lang
     return p;
   }
 
-  // Use only the proposal to form the design, before evaluating any X_l.
+  // One small, deterministic square contraction per source mode. Restrict
+  // all three legs at each end to a common subspace so that the alternating
+  // identities and the orientation of the original spin plan still apply.
+  inline Data pilotValues(int n, int k, const Local& local, const std::vector<double>& pairs,
+                          const sq::detail::Plan& plan, Z common)
+  {
+    const auto leading = [=](const std::vector<double>& score) {
+      std::vector<int> ids(n);
+      std::iota(ids.begin(),ids.end(),0);
+      std::stable_sort(ids.begin(),ids.end(),[&](int a,int b){ return score[a]>score[b]; });
+      ids.resize(k);
+      return ids;
+    };
+    Data values(n), sink(k*k*k), source(k*k*k);
+    std::array<Data,4> line;
+    sq::Blocks blocks;
+    for (int a = 0; a < 4; ++a)
+    {
+      line[a].resize(k*k);
+      blocks[a] = line[a].data();
+    }
+    for (int l = 0; l < n; ++l)
+    {
+      std::vector<double> score(n);
+      for (int i = 0; i < n; ++i) score[i] = pairs[i*n+l];
+      score[l] = std::numeric_limits<double>::infinity(); // l becomes column zero
+      const auto y = leading(score);
+      std::fill(score.begin(),score.end(),0.);
+      for (int i = 0; i < n; ++i)
+        for (int j : y)
+          for (const auto& p : local.prop) score[i] += std::norm(p[i*n+j]);
+      const auto x = leading(score);
+      for (int i = 0; i < k; ++i)
+        for (int j = 0; j < k; ++j)
+        {
+          for (int a = 0; a < 4; ++a)
+            line[a][i*k+j] = local.prop[a][x[i]*n+y[j]];
+          for (int u = 0; u < k; ++u)
+          {
+            sink[(i*k+j)*k+u] = local.sink[(x[i]*n+x[j])*n+x[u]];
+            source[(i*k+j)*k+u] = local.source[(y[i]*n+y[j])*n+y[u]];
+          }
+        }
+      sq::detail::Columns col;
+      col.index.push_back(0);
+      sq::detail::Evaluator work(k,sink.data(),source.data(),blocks,&col);
+      for (const auto& [key,terms] : plan) work.contract(key,terms,false);
+      values[l] = common*col.values.front();
+      if (!sq::detail::finite(values[l])) throw std::invalid_argument("Nonfinite Lang pilot");
+    }
+    return values;
+  }
+
+  // Fix allocations before the random draws or any full X_l are evaluated.
   // Equal-sized rank bands (up to rounding), sampled without replacement.
-  inline std::vector<Stratum> stratify(const std::vector<double>& p, const Request& r)
+  inline std::vector<Stratum> stratify(const std::vector<double>& p, const Request& r,
+                                      const Data& pilot = {})
   {
     const int n = int(p.size());
     r.validate(n);
     if (!r.strata) throw std::invalid_argument("Missing Lang strata");
+    if (pilot.size() != (r.pilotModes ? p.size() : 0))
+      throw std::invalid_argument("Wrong number of Lang pilot values");
     std::vector<int> rank(n);
     std::iota(rank.begin(),rank.end(),0);
     std::stable_sort(rank.begin(),rank.end(),[&](int i,int j) { return p[i]>p[j]; });
     std::vector<Stratum> groups(r.strata+1);
     groups[0].population = r.exactModes;
     groups[0].sample.assign(rank.begin(),rank.begin()+r.exactModes);
-    std::vector<double> mass(r.strata+1);
+    std::vector<double> weight(r.strata+1);
     std::vector<int> count(r.strata+1,2);
     const int tail = n-r.exactModes;
     auto first = rank.begin()+r.exactModes;
@@ -152,9 +230,37 @@ namespace Hadron::pfaffian_detail::baryon_lang
       g.population = tail/r.strata + (h <= tail%r.strata);
       g.sample.assign(first,first+g.population);
       first += g.population;
-      for (int l : g.sample) mass[h] += p[l];
+      double mass = 0.;
+      for (int l : g.sample) mass += p[l];
+      weight[h] = mass*mass;
+      if (!pilot.empty())
+      {
+        for (int l : g.sample) g.pilotTotal += pilot[l];
+        // Do not let rounding of N*y/N turn an exactly constant band
+        // into a nonzero variance that would affect the normalization.
+        if (std::all_of(g.sample.begin(),g.sample.end(),
+                        [&](int l) { return pilot[l]==pilot[g.sample.front()]; })) continue;
+        const Z mean = g.pilotTotal/double(g.population);
+        for (int l : g.sample) g.pilotVariance += std::norm(pilot[l]-mean);
+        g.pilotVariance /= g.population-1;
+      }
     }
-    // Greedily minimize sum_h mass_h^2 / count_h, a proxy for the
+    if (!pilot.empty())
+    {
+      // Regularize the Neyman weights N_h^2 S_h^2 with equal weight on
+      // the normalized mass model. A constant pilot falls back to mass.
+      const auto proxy = [](const Stratum& g) {
+        return double(g.population)*g.population*g.pilotVariance;
+      };
+      const double prior = std::accumulate(weight.begin(),weight.end(),0.);
+      double total = 0.;
+      for (int h = 1; h <= r.strata; ++h) total += proxy(groups[h]);
+      if (!std::isfinite(total)) throw std::invalid_argument("Nonfinite Lang pilot variance");
+      if (total > 0.)
+        for (int h = 1; h <= r.strata; ++h)
+          weight[h] = 0.5*(weight[h]/prior + proxy(groups[h])/total);
+    }
+    // Greedily minimize sum_h weight_h / count_h, a proxy for the
     // variance. Reserve two per band for an unbiased variance estimate.
     for (int d = r.exactModes+2*r.strata; d < r.draws; ++d)
     {
@@ -163,7 +269,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
       for (int h = 1; h <= r.strata; ++h)
         if (count[h] < groups[h].population)
         {
-          const double delta = mass[h]*mass[h]/(double(count[h])*(count[h]+1));
+          const double delta = weight[h]/(double(count[h])*(count[h]+1));
           if (delta > gain) { best = h; gain = delta; }
         }
       ++count[best];
@@ -187,12 +293,20 @@ namespace Hadron::pfaffian_detail::baryon_lang
     r.validate(n);
     const Local localized(n,sink,source,p,r.sink,r.source);
     Estimate out;
-    out.probability = probabilities(n,localized,r.propagated);
+    const auto plan = sq::detail::makePlan(poly);
+    std::vector<double> pairs;
+    const auto start = std::chrono::steady_clock::now();
+    out.probability = probabilities(n,localized,r.propagated,r.pilotModes ? &pairs : nullptr);
+    if (r.pilotModes)
+    {
+      out.pilot = pilotValues(n,r.pilotModes,localized,pairs,plan,common);
+      out.pilotSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    }
     out.multiplicity.resize(n);
     out.contribution.resize(n);
     if (r.strata)
     {
-      out.groups = stratify(out.probability,r);
+      out.groups = stratify(out.probability,r,out.pilot);
       for (const auto& g : out.groups)
         for (int l : g.sample) out.multiplicity[l] = 1;
     }
@@ -209,7 +323,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
       if (out.multiplicity[l]) selected.index.push_back(l);
     const auto blocks = localized.blocks();
     sq::detail::Evaluator work(n,localized.sink.data(),localized.source.data(),blocks,&selected);
-    for (const auto& [key,terms] : sq::detail::makePlan(poly))
+    for (const auto& [key,terms] : plan)
       work.contract(key,terms,false);
 
     // Each X_l contains the sum over all seven squares, including signs.
@@ -218,6 +332,20 @@ namespace Hadron::pfaffian_detail::baryon_lang
       out.contribution[selected.index[i]] = common * selected.values[i];
     if (r.strata)
     {
+      // The exact prefix is deterministic. Fit only there, never on a
+      // random tail value. Shrink the through-origin slope toward zero.
+      if (r.pilotControl)
+      {
+        Z dot{};
+        double norm = 0.;
+        for (int l : out.groups.front().sample)
+        {
+          dot += out.contribution[l]*std::conj(out.pilot[l]);
+          norm += std::norm(out.pilot[l]);
+        }
+        if (norm > 0.) out.control = 0.5*(dot/norm);
+        if (!sq::detail::finite(out.control)) throw std::invalid_argument("Nonfinite Lang control");
+      }
       // Expand each sample by inverse inclusion probability. Estimate
       // the finite-population variance from complex within-band scatter.
       double variance = 0.;
@@ -226,12 +354,20 @@ namespace Hadron::pfaffian_detail::baryon_lang
         const int m = int(g.sample.size()), N = g.population;
         if (!m) continue; // optional empty exact prefix
         Z sum{};
-        for (int l : g.sample) sum += out.contribution[l];
-        out.value += sum/g.inclusion();
-        if (m == N) continue;
+        if (m == N)
+        {
+          for (int l : g.sample) sum += out.contribution[l];
+          out.value += sum;
+          continue;
+        }
+        const auto residual = [&](int l) {
+          return r.pilotControl ? out.contribution[l]-out.control*out.pilot[l] : out.contribution[l];
+        };
+        for (int l : g.sample) sum += residual(l);
+        out.value += out.control*g.pilotTotal + sum/g.inclusion();
         const Z mean = sum/double(m);
         double scatter = 0.;
-        for (int l : g.sample) scatter += std::norm(out.contribution[l]-mean);
+        for (int l : g.sample) scatter += std::norm(residual(l)-mean);
         variance += double(N)*(N-m)/m * (scatter/(m-1));
       }
       out.standardError = std::sqrt(variance);
