@@ -67,6 +67,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
     int exactModes = 0, strata = 0;
     int pilotModes = 0;
     bool pilotControl = false;
+    int intermediateModes = 0, intermediateDraws = 0;
 
     void validate(int n) const
     {
@@ -76,6 +77,12 @@ namespace Hadron::pfaffian_detail::baryon_lang
         throw std::invalid_argument("Lang pilot requires propagated strata and 3 <= pilot_modes < modes");
       if (pilotControl && (!pilotModes || exactModes <= 0))
         throw std::invalid_argument("Lang pilot control requires a pilot and a nonempty exact prefix");
+      if ((intermediateModes || intermediateDraws) &&
+          (!pilotControl || intermediateModes <= pilotModes || intermediateModes >= n ||
+           intermediateDraws < draws || intermediateDraws > n))
+        throw std::invalid_argument(
+          "Multilevel Lang requires pilot_control, pilot_modes < intermediate_modes < modes "
+          "and draws <= intermediate_draws <= modes");
       if (strata == 0 && exactModes == 0) return; // IID, with replacement
       if (strata <= 0 || exactModes < 0 || draws > n || strata > (draws-exactModes)/2)
         throw std::invalid_argument(
@@ -87,6 +94,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
   {
     int population = 0;
     std::vector<int> sample;
+    std::vector<int> intermediate; // sample is a prefix of this permutation
     Z pilotTotal{};
     double pilotVariance = 0.;
     double inclusion() const { return double(sample.size())/population; }
@@ -103,6 +111,9 @@ namespace Hadron::pfaffian_detail::baryon_lang
     Data pilot;
     Z control{};
     double pilotSeconds = 0.;
+    Data intermediate;
+    Z intermediateControl{};
+    double intermediateSeconds = 0.;
   };
 
   // Source-only sampling marginalizes two legs of a triple drawn
@@ -151,11 +162,12 @@ namespace Hadron::pfaffian_detail::baryon_lang
     return p;
   }
 
-  // One small, deterministic square contraction per source mode. Restrict
+  // One small, deterministic square contraction per requested source mode. Restrict
   // all three legs at each end to a common subspace so that the alternating
   // identities and the orientation of the original spin plan still apply.
   inline Data pilotValues(int n, int k, const Local& local, const std::vector<double>& pairs,
-                          const sq::detail::Plan& plan, Z common)
+                          const sq::detail::Plan& plan, Z common,
+                          const std::vector<bool>* selected = nullptr)
   {
     const auto leading = [=](const std::vector<double>& score) {
       std::vector<int> ids(n);
@@ -174,6 +186,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
     }
     for (int l = 0; l < n; ++l)
     {
+      if (selected && !(*selected)[l]) continue;
       std::vector<double> score(n);
       for (int i = 0; i < n; ++i) score[i] = pairs[i*n+l];
       score[l] = std::numeric_limits<double>::infinity(); // l becomes column zero
@@ -220,6 +233,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
     std::vector<Stratum> groups(r.strata+1);
     groups[0].population = r.exactModes;
     groups[0].sample.assign(rank.begin(),rank.begin()+r.exactModes);
+    if (r.intermediateModes) groups[0].intermediate = groups[0].sample;
     std::vector<double> weight(r.strata+1);
     std::vector<int> count(r.strata+1,2);
     const int tail = n-r.exactModes;
@@ -262,18 +276,27 @@ namespace Hadron::pfaffian_detail::baryon_lang
     }
     // Greedily minimize sum_h weight_h / count_h, a proxy for the
     // variance. Reserve two per band for an unbiased variance estimate.
-    for (int d = r.exactModes+2*r.strata; d < r.draws; ++d)
+    // Continue the same greedy sequence for the larger intermediate
+    // sample. Neither the full allocations nor the RNG stream change.
+    int budget = r.exactModes+2*r.strata;
+    auto extend = [&](int limit)
     {
-      int best = 0;
-      double gain = -1.;
-      for (int h = 1; h <= r.strata; ++h)
-        if (count[h] < groups[h].population)
-        {
-          const double delta = weight[h]/(double(count[h])*(count[h]+1));
-          if (delta > gain) { best = h; gain = delta; }
-        }
-      ++count[best];
-    }
+      for (; budget < limit; ++budget)
+      {
+        int best = 0;
+        double gain = -1.;
+        for (int h = 1; h <= r.strata; ++h)
+          if (count[h] < groups[h].population)
+          {
+            const double delta = weight[h]/(double(count[h])*(count[h]+1));
+            if (delta > gain) { best = h; gain = delta; }
+          }
+        ++count[best];
+      }
+    };
+    extend(r.draws);
+    const auto full = count;
+    extend(r.intermediateDraws);
     // Shuffle entire bands so increasing the budget with the same seed
     // extends each sample without changing the previously selected modes.
     std::mt19937_64 generator(r.seed);
@@ -281,9 +304,54 @@ namespace Hadron::pfaffian_detail::baryon_lang
     {
       auto& sample = groups[h].sample;
       std::shuffle(sample.begin(),sample.end(),generator);
-      sample.resize(count[h]);
+      if (r.intermediateModes)
+        groups[h].intermediate.assign(sample.begin(),sample.begin()+count[h]);
+      sample.resize(full[h]);
     }
     return groups;
+  }
+
+  // Fit on the deterministic prefix only. The two slopes are fixed
+  // with respect to all the random tail selections.
+  inline Z controlSlope(const Estimate& out, const Data& pilot, double shrink)
+  {
+    Z dot{};
+    double norm = 0.;
+    for (int l : out.groups.front().sample)
+    {
+      dot += out.contribution[l]*std::conj(pilot[l]);
+      norm += std::norm(pilot[l]);
+    }
+    const Z slope = norm > 0. ? shrink*(dot/norm) : Z{};
+    if (!sq::detail::finite(slope)) throw std::invalid_argument("Nonfinite Lang control");
+    return slope;
+  }
+
+  // For nested samples of sizes d <= m <= N, the full sample is
+  // conditionally uniform within the intermediate sample. Total variance
+  // is F(m) Var(X-A) + (F(d)-F(m)) Var(X-B), F(j)=N(N-j)/j.
+  // Both sample variances use only the d paired full observations.
+  inline double addMultilevelBand(Estimate& out, const Stratum& g)
+  {
+    const int d = int(g.sample.size()), m = int(g.intermediate.size()), N = g.population;
+    const auto coarse = [&](int l) { return out.control*out.pilot[l]; };
+    const auto middle = [&](int l) { return out.intermediateControl*out.intermediate[l]; };
+    Z correction{}, residual{}, raw{};
+    for (int l : g.intermediate) correction += middle(l)-coarse(l);
+    for (int l : g.sample)
+    {
+      raw += out.contribution[l]-coarse(l);
+      residual += out.contribution[l]-middle(l);
+    }
+    out.value += out.control*g.pilotTotal + double(N)/m*correction + double(N)/d*residual;
+    const Z mean0 = raw/double(d), mean1 = residual/double(d);
+    double s0 = 0., s1 = 0.;
+    for (int l : g.sample)
+    {
+      s0 += std::norm(out.contribution[l]-coarse(l)-mean0);
+      s1 += std::norm(out.contribution[l]-middle(l)-mean1);
+    }
+    return (double(N)*(N-m)/m*s0 + double(N)*N*(m-d)/m/d*s1)/(d-1);
   }
 
   inline Estimate estimate(int n, const Z* sink, const Z* source,
@@ -309,6 +377,16 @@ namespace Hadron::pfaffian_detail::baryon_lang
       out.groups = stratify(out.probability,r,out.pilot);
       for (const auto& g : out.groups)
         for (int l : g.sample) out.multiplicity[l] = 1;
+      if (r.intermediateModes)
+      {
+        const auto begin = std::chrono::steady_clock::now();
+        std::vector<bool> mask(n,false);
+        for (const auto& g : out.groups)
+          for (int l : g.intermediate) mask[l] = true;
+        out.intermediate = pilotValues(n,r.intermediateModes,localized,pairs,plan,common,&mask);
+        out.intermediateSeconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+      }
     }
     else
     {
@@ -332,20 +410,8 @@ namespace Hadron::pfaffian_detail::baryon_lang
       out.contribution[selected.index[i]] = common * selected.values[i];
     if (r.strata)
     {
-      // The exact prefix is deterministic. Fit only there, never on a
-      // random tail value. Shrink the through-origin slope toward zero.
-      if (r.pilotControl)
-      {
-        Z dot{};
-        double norm = 0.;
-        for (int l : out.groups.front().sample)
-        {
-          dot += out.contribution[l]*std::conj(out.pilot[l]);
-          norm += std::norm(out.pilot[l]);
-        }
-        if (norm > 0.) out.control = 0.5*(dot/norm);
-        if (!sq::detail::finite(out.control)) throw std::invalid_argument("Nonfinite Lang control");
-      }
+      if (r.pilotControl) out.control = controlSlope(out,out.pilot,0.5);
+      if (r.intermediateModes) out.intermediateControl = controlSlope(out,out.intermediate,0.75);
       // Expand each sample by inverse inclusion probability. Estimate
       // the finite-population variance from complex within-band scatter.
       double variance = 0.;
@@ -358,6 +424,11 @@ namespace Hadron::pfaffian_detail::baryon_lang
         {
           for (int l : g.sample) sum += out.contribution[l];
           out.value += sum;
+          continue;
+        }
+        if (int(g.intermediate.size()) > m)
+        {
+          variance += addMultilevelBand(out,g);
           continue;
         }
         const auto residual = [&](int l) {

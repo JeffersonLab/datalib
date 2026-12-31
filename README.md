@@ -409,3 +409,15 @@ sample of residuals. `Estimate::pilot` holds all pilot values and
 `Estimate::control` is the complex coefficient. The standard error
 uses the within-group residual variance. Both pilot options default
 to off.
+
+For a nested multilevel control, keep the pilot control enabled and
+set `Sampling::intermediateModes` and `Sampling::intermediateDraws`.
+For example, with 128 modes, 8 exact and 8 strata, use pilot dimension
+18, intermediate dimension 32, 88 intermediate draws and 37 full draws.
+Each budget includes the exact prefix. The intermediate budget extends
+the same allocation sequence. Each full sample is a prefix of its
+group's intermediate sample. The intermediate square contraction runs
+only for those selected intermediate columns. The reported variance
+accounts for overlap of the two samples. The fitted controls use only
+the exact prefix. Both new fields default to zero, retaining the
+original control.
