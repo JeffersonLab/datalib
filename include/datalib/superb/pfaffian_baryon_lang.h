@@ -63,6 +63,24 @@ namespace Hadron::pfaffian_detail::baryon_lang
     std::uint64_t seed;
     Data sink, source;
     bool propagated = false;
+    int exactModes = 0, strata = 0;
+
+    void validate(int n) const
+    {
+      if (draws < 2)
+        throw std::invalid_argument("Lang error estimation requires at least two draws");
+      if (strata == 0 && exactModes == 0) return; // IID, with replacement
+      if (strata <= 0 || exactModes < 0 || draws > n || strata > (draws-exactModes)/2)
+        throw std::invalid_argument(
+          "Stratified Lang requires 0 <= exact_modes, strata > 0 and exact_modes + 2*strata <= draws <= modes");
+    }
+  };
+
+  struct Stratum
+  {
+    int population = 0;
+    std::vector<int> sample;
+    double inclusion() const { return double(sample.size())/population; }
   };
 
   struct Estimate
@@ -72,6 +90,7 @@ namespace Hadron::pfaffian_detail::baryon_lang
     std::vector<double> probability;
     std::vector<int> multiplicity;
     Data contribution;
+    std::vector<Stratum> groups; // Empty for IID. Group 0 is the exact prefix.
   };
 
   // Source-only sampling marginalizes two legs of a triple drawn
@@ -110,21 +129,80 @@ namespace Hadron::pfaffian_detail::baryon_lang
     return p;
   }
 
+  // Use only the proposal to form the design, before evaluating any X_l.
+  // Equal-sized rank bands (up to rounding), sampled without replacement.
+  inline std::vector<Stratum> stratify(const std::vector<double>& p, const Request& r)
+  {
+    const int n = int(p.size());
+    r.validate(n);
+    if (!r.strata) throw std::invalid_argument("Missing Lang strata");
+    std::vector<int> rank(n);
+    std::iota(rank.begin(),rank.end(),0);
+    std::stable_sort(rank.begin(),rank.end(),[&](int i,int j) { return p[i]>p[j]; });
+    std::vector<Stratum> groups(r.strata+1);
+    groups[0].population = r.exactModes;
+    groups[0].sample.assign(rank.begin(),rank.begin()+r.exactModes);
+    std::vector<double> mass(r.strata+1);
+    std::vector<int> count(r.strata+1,2);
+    const int tail = n-r.exactModes;
+    auto first = rank.begin()+r.exactModes;
+    for (int h = 1; h <= r.strata; ++h)
+    {
+      auto& g = groups[h];
+      g.population = tail/r.strata + (h <= tail%r.strata);
+      g.sample.assign(first,first+g.population);
+      first += g.population;
+      for (int l : g.sample) mass[h] += p[l];
+    }
+    // Greedily minimize sum_h mass_h^2 / count_h, a proxy for the
+    // variance. Reserve two per band for an unbiased variance estimate.
+    for (int d = r.exactModes+2*r.strata; d < r.draws; ++d)
+    {
+      int best = 0;
+      double gain = -1.;
+      for (int h = 1; h <= r.strata; ++h)
+        if (count[h] < groups[h].population)
+        {
+          const double delta = mass[h]*mass[h]/(double(count[h])*(count[h]+1));
+          if (delta > gain) { best = h; gain = delta; }
+        }
+      ++count[best];
+    }
+    // Shuffle entire bands so increasing the budget with the same seed
+    // extends each sample without changing the previously selected modes.
+    std::mt19937_64 generator(r.seed);
+    for (int h = 1; h <= r.strata; ++h)
+    {
+      auto& sample = groups[h].sample;
+      std::shuffle(sample.begin(),sample.end(),generator);
+      sample.resize(count[h]);
+    }
+    return groups;
+  }
+
   inline Estimate estimate(int n, const Z* sink, const Z* source,
                            const sq::Blocks& p, const sq::Poly& poly,
                            Z common, const Request& r)
   {
-    if (r.draws < 2)
-      throw std::invalid_argument("Lang error estimation requires at least two draws");
+    r.validate(n);
     const Local localized(n,sink,source,p,r.sink,r.source);
     Estimate out;
     out.probability = probabilities(n,localized,r.propagated);
     out.multiplicity.resize(n);
     out.contribution.resize(n);
-    std::mt19937_64 generator(r.seed);
-    std::discrete_distribution<int> pick(out.probability.begin(),out.probability.end());
-    out.probability = pick.probabilities();
-    for (int d = 0; d < r.draws; ++d) ++out.multiplicity[pick(generator)];
+    if (r.strata)
+    {
+      out.groups = stratify(out.probability,r);
+      for (const auto& g : out.groups)
+        for (int l : g.sample) out.multiplicity[l] = 1;
+    }
+    else
+    {
+      std::mt19937_64 generator(r.seed);
+      std::discrete_distribution<int> pick(out.probability.begin(),out.probability.end());
+      out.probability = pick.probabilities();
+      for (int d = 0; d < r.draws; ++d) ++out.multiplicity[pick(generator)];
+    }
 
     sq::detail::Columns selected;
     for (int l = 0; l < n; ++l)
@@ -135,14 +213,33 @@ namespace Hadron::pfaffian_detail::baryon_lang
       work.contract(key,terms,false);
 
     // Each X_l contains the sum over all seven squares, including signs.
-    // The same draw is used in every term of that sum. Compute the
-    // complex mean-square error from whole draws, including duplicates.
+    // The same draw is used in every term of that sum.
     for (std::size_t i = 0; i < selected.index.size(); ++i)
+      out.contribution[selected.index[i]] = common * selected.values[i];
+    if (r.strata)
     {
-      const int l = selected.index[i];
-      out.contribution[l] = common * selected.values[i];
-      out.value += double(out.multiplicity[l])*out.contribution[l]/out.probability[l];
+      // Expand each sample by inverse inclusion probability. Estimate
+      // the finite-population variance from complex within-band scatter.
+      double variance = 0.;
+      for (const auto& g : out.groups)
+      {
+        const int m = int(g.sample.size()), N = g.population;
+        if (!m) continue; // optional empty exact prefix
+        Z sum{};
+        for (int l : g.sample) sum += out.contribution[l];
+        out.value += sum/g.inclusion();
+        if (m == N) continue;
+        const Z mean = sum/double(m);
+        double scatter = 0.;
+        for (int l : g.sample) scatter += std::norm(out.contribution[l]-mean);
+        variance += double(N)*(N-m)/m * (scatter/(m-1));
+      }
+      out.standardError = std::sqrt(variance);
+      return out;
     }
+    // IID complex mean-square error includes repeated draws.
+    for (int l : selected.index)
+      out.value += double(out.multiplicity[l])*out.contribution[l]/out.probability[l];
     out.value /= double(r.draws);
     double scatter = 0.;
     for (int l : selected.index)

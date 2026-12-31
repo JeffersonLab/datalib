@@ -382,3 +382,14 @@ error and selected source modes. One sample fixes a single mode in
 the right square panel and the closure. Its two other source indices
 and all spin labels are summed exactly. Repeated draws use the same
 computed contribution with its multiplicity.
+
+To sample without replacement, set `Sampling::strata` to the number
+of rank groups and `Sampling::exactModes` to the number of leading
+modes to sum exactly. With `propagated = true` the ranking uses the
+transported sink. The draw count includes the exact prefix and at
+least two modes per group, up to the mode dimension. For example, at
+128 modes use 37 draws, 8 exact modes and 8 groups. Each remaining
+group has 15 modes. The group allocation uses its proposal mass.
+The estimate uses inverse inclusion weights with a finite population
+correction to the variance. `Estimate::groups[0]` is the exact prefix.
+Omitting both settings retains sampling with replacement.
