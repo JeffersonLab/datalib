@@ -91,6 +91,27 @@ applies boundary conditions. Each smeared term may contain one baryon
 per endpoint and up to four mesons total, or two or three baryons per
 endpoint without mesons. All three cases include quark exchange.
 
+For the ordered one- and two-baryon cases, the optional workspace
+limits dense temporary arrays. For example,
+
+```cpp
+using Batch = Hadron::PfaffianBaryonBatch;
+Batch::Workspace limit{std::size_t{2048} << 20, 64};
+Batch::Counts report;
+auto values = batch.evaluate(times, data, &report, Batch::Complete::exact, nullptr, &limit);
+```
+
+The two fields are bytes and maximum contracted-mode panel width.
+The evaluator bounds the path, join and exchange arrays together with
+the three transform and packing panels. It rejects infeasible limits.
+`report.workspaceBytes` is the planned payload bound and `report.tileWidth`
+is the actual width. Input storage, scalar outputs, schedule metadata,
+BLAS and allocator overhead are separate. A sparse provider can also
+return `factoredBaryon(vertex,time)` with a stable row-major cube pointer
+`tensor` and a map `weights` from spin triples to complex coefficients.
+This shares the spatial tensor while preserving the full spin sum.
+Creation conventions must already be applied by the provider.
+
 For one or two baryons pass `true` as the third constructor argument
 to antisymmetrize identical-flavor tensor slots. Three baryons always
 use this projection. Every spin and mode index is permuted together.
