@@ -3525,7 +3525,7 @@ namespace Hadron
     }
 
     /// Return the props
-    /// \param db: prop storage
+    /// \param read_prop: read one Prop4 key, returning zero on success
     /// \param prop_keys: list of props keys
     /// \param perms: list of permutations, one for each prop key, either {0,1,2,3} or {1,0,3,2}
     /// \param do_conj: list of whether to conjugate the elemental, one for each prop key
@@ -3533,8 +3533,9 @@ namespace Hadron
     /// \param ev_size: number of eigenvectors and spins to return, "vwrs"
     /// \param dist_labels: dimensions to be distributed, some of "vwrsi"
 
-    inline SBN::Tensor get_prop_elementals_from_storage(
-      const Datalib::TensorStorage::StorageProp4& db,
+    template<class ReadProp>
+    inline SBN::Tensor get_prop_elementals_from_reader(
+      const ReadProp& read_prop,
       const std::vector<Hadron::KeyProp4ElementalOperator_t>& prop_keys,
       const std::vector<SBN::Coor>& perms, const std::vector<bool>& do_conj,
       const SBN::Coor& ev_from, const SBN::Coor& ev_size, const std::string& dist_labels,
@@ -3583,7 +3584,7 @@ namespace Hadron
 	bool this_conj = do_conj.at(i);
 	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-	  if (db.get(key, val) == 0)
+	  if (read_prop(key, val) == 0)
 	    break;
 	  if (attempt == 1)
 	  {
@@ -3631,6 +3632,32 @@ namespace Hadron
       }
 
       return props;
+    }
+
+    inline SBN::Tensor get_prop_elementals_from_storage(
+      const Datalib::TensorStorage::StorageProp4& db,
+      const std::vector<Hadron::KeyProp4ElementalOperator_t>& prop_keys,
+      const std::vector<SBN::Coor>& perms, const std::vector<bool>& do_conj,
+      const SBN::Coor& ev_from, const SBN::Coor& ev_size, const std::string& dist_labels,
+      const SBN::Tensor& perm)
+    {
+      return get_prop_elementals_from_reader(
+        [&](const auto& key, auto& val) { return db.get(key, val); },
+        prop_keys, perms, do_conj, ev_from, ev_size, dist_labels, perm);
+    }
+
+    // Keep key reversal, gamma5 hermiticity and DR-to-DP rotation identical
+    // to the ordinary reader. Only the legacy spin-record I/O changes.
+    inline SBN::Tensor get_streamed_prop_elementals_from_storage(
+      const Datalib::TensorStorage::StorageProp4& db,
+      const std::vector<Hadron::KeyProp4ElementalOperator_t>& prop_keys,
+      const std::vector<SBN::Coor>& perms, const std::vector<bool>& do_conj,
+      const SBN::Coor& ev_from, const SBN::Coor& ev_size, const std::string& dist_labels,
+      const SBN::Tensor& perm)
+    {
+      return get_prop_elementals_from_reader(
+        [&](const auto& key, auto& val) { return db.get_streamed(key, val); },
+        prop_keys, perms, do_conj, ev_from, ev_size, dist_labels, perm);
     }
 
     /// Return a tensor with all the requested propagators

@@ -101,7 +101,7 @@ Batch::Counts report;
 auto values = batch.evaluate(times, data, &report, Batch::Complete::exact, nullptr, &limit);
 ```
 
-The two fields are bytes and maximum contracted-mode panel width.
+The first two fields specify bytes and maximum contracted-mode panel width.
 The evaluator bounds the path, join and exchange arrays together with
 the three transform and packing panels. It rejects infeasible limits.
 `report.workspaceBytes` is the planned payload bound and `report.tileWidth`
@@ -111,6 +111,24 @@ return `factoredBaryon(vertex,time)` with a stable row-major cube pointer
 `tensor` and a map `weights` from spin triples to complex coefficients.
 This shares the spatial tensor while preserving the full spin sum.
 Creation conventions must already be applied by the provider.
+
+Set `limit.streamPaths = true` to close meson loops during a depth-first
+traversal of shared path suffixes. Keep a packed dense mode block for
+each demanded terminal spin pair. A shared exchange closure can require
+the entire spin matrix. The temporary bound takes the maximum of path
+formation and the subsequent panel reductions. The counts `pathBlocks`
+and `pathDepth` report the retained blocks and scratch depth.
+
+For legacy SDBs the bundled FILEDB build provides
+[RecordStream](include/datalib/storage/record_stream.h). Construct it with
+a filename and serialized key, test `found()`, decode through the binary
+reader and call `finish()` before using the data. This checks both the
+whole FILEDB value and any DataLib checksum trailer. Each reader opens
+a private read-only handle with an 8 MiB page cache. External FILEDB builds
+reject this request because their public API returns the entire value.
+`StorageProp4::get_streamed` decodes spin records into a single Prop4
+tensor without filling the normal caches. The original acquisition path
+remains the default.
 
 For one or two baryons pass `true` as the third constructor argument
 to antisymmetrize identical-flavor tensor slots. Three baryons always

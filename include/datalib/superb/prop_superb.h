@@ -11,9 +11,12 @@
 #include "ConfDataStoreDBSimple.h"
 #include "datalib/superb/prop_elem_type.h"
 #include "datalib/storage/filedb.h"
+#include "datalib/storage/record_stream.h"
 #include "datalib/superb/superb_aux.h"
 #include <datalib/model/xml_array.h>
 #include <datalib/model/xml_array4d.h>
+#include <limits>
+#include <vector>
 
 namespace Hadron
 {
@@ -234,6 +237,22 @@ namespace Datalib::TensorStorage
 #endif
 
       return 0;
+    }
+
+    // Use a private, small page cache for legacy spin records. Leave
+    // the regular database and reusable Prop4 tensor caches untouched.
+    int get_streamed(const Hadron::KeyProp4ElementalOperator_t& key,
+                     Hadron::ValProp4ElementalOperator_t& val) const
+    {
+#ifdef USE_SUPERBBLAS
+      if (!sb_stores.empty())
+        throw std::invalid_argument("Streamed propagators require legacy SDB inputs");
+#endif
+      if (is_dummy || db_stores.empty())
+        throw std::invalid_argument("Streamed propagators require stored legacy SDB inputs");
+      for (const auto& store : db_stores)
+        if (get_db<true>(store, key, val)) return 0;
+      return -1;
     }
 
   private:
@@ -602,6 +621,7 @@ namespace Datalib::TensorStorage
       }
     }
 
+    template<bool Stream = false>
     static bool get_db(const OldStorage& sto, const Hadron::KeyProp4ElementalOperator_t& key,
 		       Hadron::ValProp4ElementalOperator_t& val)
     {
@@ -627,7 +647,38 @@ namespace Datalib::TensorStorage
 	{
 	  old_key.key().spin_l = sl;
 	  old_key.key().spin_r = sr;
-	  if (sto.db.get(old_key, val0) != 0)
+	  if constexpr (Stream)
+	  {
+	    std::string encoded;
+	    old_key.writeObject(encoded);
+	    Datalib::Storage::RecordStream record(sto.db.storageName(), encoded);
+	    if (!record.found()) return false;
+	    // The legacy codec stores mat[j][i] in columns. Validate the
+	    // shape before allocating Array4d, whose extents multiply as int.
+	    int rows = 0, cols = 0;
+	    record.read(rows);
+	    record.read(cols);
+	    constexpr int spins = Datalib::TensorStorage::spin_count;
+	    if (record.fail() || rows <= 0 || rows != cols ||
+	        rows > std::numeric_limits<int>::max()/spins/spins/rows ||
+	        ((sl || sr) && rows != n))
+	      throw std::runtime_error("Inconsistent shape in streamed prop spin records");
+	    n = rows;
+	    const auto size = 8 + sizeof(T)*n*n;
+	    if (record.size() != size && record.size() != size+4)
+	      throw std::runtime_error("Wrong length for streamed prop spin record");
+	    if (!sl && !sr) val.op.resize(n,n,spins,spins);
+	    std::vector<T> column(n);
+	    for (int i = 0; i < n; ++i)
+	    {
+	      record.readArray(reinterpret_cast<char*>(column.data()),sizeof(double),2*n);
+	      for (int j = 0; j < n; ++j)
+	        val.op(j,i,sl,sr) = column[j];
+	    }
+	    record.finish();
+	    continue;
+	  }
+	  else if (sto.db.get(old_key, val0) != 0)
 	    return false;
 
 	  if (sl == 0 && sr == 0)

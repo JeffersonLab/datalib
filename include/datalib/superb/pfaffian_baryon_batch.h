@@ -42,12 +42,12 @@ namespace Hadron
       std::size_t paths = 0, loops = 0, singles = 0, exchanges = 0, reductions = 0;
     };
     // Opt-in cap for the dense work arrays of the ordered recurrence.
-    struct Workspace { std::size_t bytes; int tile = 64; };
+    struct Workspace { std::size_t bytes; int tile = 64; bool streamPaths = false; };
     struct Counts
     {
       std::size_t transformed = 0, triangles = 0, squareWords = 0;
       double projectionResidual = 0.;
-      std::size_t workspaceBytes = 0;
+      std::size_t workspaceBytes = 0, pathBlocks = 0, pathDepth = 0;
       int tileWidth = 0;
       pfaffian_detail::baryon_lang::Estimate estimate;
       std::size_t first = 0, second = 0, joins = 0, peakExchange = 0;
@@ -948,16 +948,69 @@ namespace Hadron
       return values;
     }
 
+    // Every non-bare path has one suffix. Visit its consumers depth first,
+    // closing loops before the shared suffix buffer is reused. Only retain
+    // the terminal spin blocks that can reach a baryon reduction.
+    struct PathPlan
+    {
+      std::vector<List> children, loopsOf;
+      std::vector<unsigned> mask;
+      std::size_t depth = 0, blocks = 0;
+    };
+
+    PathPlan streamPlan(const std::vector<Components>& baryons, int spins) const
+    {
+      PathPlan plan;
+      plan.children.resize(paths.size());
+      plan.loopsOf.resize(paths.size());
+      plan.mask.resize(paths.size());
+      std::vector<std::size_t> depths(paths.size());
+      for (int i : activePaths)
+      {
+        const auto tail = paths[i].tail;
+        if (tail == none) continue;
+        plan.children[tail].push_back(i);
+        depths[i] = depths[tail]+1;
+        plan.depth = std::max(plan.depth,depths[i]);
+      }
+      for (int id : activeLoops) plan.loopsOf[loops[id].second].push_back(id);
+      for (const auto& [r,use] : work)
+      {
+        // Shared NN exchanges can also have a direct consumer. The
+        // ordinary close() routine needs its entire final matrix.
+        if (!use.cross.empty())
+        {
+          const auto full = (1u << (spins*spins))-1;
+          for (auto [p,id] : use.cross) plan.mask[p] = full;
+          for (auto [p,id] : use.direct) plan.mask[p] = full;
+        }
+        const int i = (r.k+1)%3, j = (r.k+2)%3;
+        for (const auto& sink : baryons[r.sink])
+          for (const auto& source : baryons[r.source])
+          {
+            const auto demand = [&](int path, int leg) {
+              plan.mask[path] |= 1u << (sink.spin[leg]*spins+source.spin[r.dest[leg]]);
+            };
+            demand(r.first,i);
+            demand(r.second,j);
+            for (auto [p,id] : use.direct) demand(p,r.k);
+          }
+      }
+      for (int i : activePaths)
+        if (paths[i].tail != none) plan.blocks += std::popcount(plan.mask[i]);
+      return plan;
+    }
+
     // Budget dense numerical temporaries, separately from immutable provider
     // inputs, scalar results, schedule metadata and the BLAS implementation.
-    // Simulate the exchange last-use order before reading any elementals.
+    // Simulate the exchange last-use order before forming meson paths.
     struct TilePlan
     {
       int width = 0, batch = 64;
       std::size_t bytes = 0, pending = 0;
     };
 
-    TilePlan tilePlan(int m, int n, const Workspace& limit) const
+    TilePlan tilePlan(int m, int n, const Workspace& limit, const PathPlan* stream = nullptr) const
     {
       if (project || !activeTriples.empty() || limit.tile < 1 || limit.bytes == 0)
         throw std::invalid_argument("Bounded baryons require ordered one- or two-baryon terms and positive limits");
@@ -975,9 +1028,11 @@ namespace Hadron
         heads.emplace(p.flavor,p.from,p.to,p.meson);
         ++sums;
       }
-      if (sums + heads.size() > capacity/square) fail();
+      const auto retained = stream ? stream->blocks*plane : sums*square;
+      const auto peaks = heads.size() + (stream ? stream->depth : 0);
+      if (retained > capacity || peaks > (capacity-retained)/square) fail();
       TilePlan plan;
-      plan.bytes = (sums + heads.size())*square*sizeof(Complex);
+      plan.bytes = (retained + peaks*square)*sizeof(Complex);
       if (work.empty()) return plan;
 
       List uses;
@@ -1000,8 +1055,8 @@ namespace Hadron
 
       // A reduction with only direct closures is immediately traced. Only
       // reductions used in exchanges need full spin-mode output matrices.
-      if (sums + plan.pending > capacity/square) fail();
-      const auto spare = capacity - (sums + plan.pending)*square;
+      if (plan.pending > (capacity-retained)/square) fail();
+      const auto spare = capacity - retained - plan.pending*square;
       if (spare < 4*plane) fail();
       if (plan.pending)
       {
@@ -1018,7 +1073,7 @@ namespace Hadron
           count += !begin->second.cross.empty();
         peak = std::max(peak,count);
       }
-      const auto fixed = (sums + plan.pending + peak)*square + plane;
+      const auto fixed = retained + (plan.pending + peak)*square + plane;
       plan.width = int(std::min<std::size_t>(std::min(m,limit.tile),(capacity-fixed)/(3*plane)));
       if (!plan.width) fail();
       plan.bytes = std::max(plan.bytes,(fixed+3*plane*plan.width)*sizeof(Complex));
@@ -1098,7 +1153,9 @@ namespace Hadron
       const std::size_t square = std::size_t(n)*n, cube = std::size_t(m)*m*m;
       if (cube > std::numeric_limits<int>::max())
         throw std::invalid_argument("Baryon block exceeds integer indexing range");
-      const TilePlan tile = limit ? tilePlan(m,n,*limit) : TilePlan{};
+      if (limit && limit->streamPaths && (project || !activeTriples.empty()))
+        throw std::invalid_argument("Streamed paths require an ordered one- or two-baryon plan");
+      TilePlan tile = limit && !limit->streamPaths ? tilePlan(m,n,*limit) : TilePlan{};
       const auto matrix = [&](const Tensor& t) -> const Tensor& {
         if (t.size() != square) throw std::invalid_argument("Wrong baryon line matrix shape");
         return t;
@@ -1162,33 +1219,96 @@ namespace Hadron
 
       Tensor{}.swap(permuted);
 
-      // Suffixes precede their consumers. Each P M product is also
-      // shared across distinct suffixes. Bare lines stay in the provider.
+      const bool streamed = limit && limit->streamPaths;
+      PathPlan schedule;
+      if (streamed)
+      {
+        schedule = streamPlan(baryons,spins);
+        tile = tilePlan(m,n,*limit,&schedule);
+      }
       std::vector<const Tensor*> lines(paths.size());
       std::vector<Tensor> sums(paths.size());
-      std::map<std::tuple<char,int,int,int>,Tensor> heads;
-      for (int i : activePaths)
-      {
-        const auto& p = paths[i];
-        const auto& line = matrix(data.propagator(p.flavor,times[p.from],times[p.to]));
-        if (p.tail == none) { lines[i] = &line; continue; }
-        auto& head = heads[{p.flavor,p.from,p.to,p.meson}];
-        if (head.empty())
-        {
-          const auto& v = meson(p.meson);
-          if (!pfaffian_detail::spinMultiply(line,v,head,n,false))
-            pfaffian_detail::multiply(line,v,head,n);
-        }
-        pfaffian_detail::multiply(head,*lines[p.tail],sums[i],n);
-        lines[i] = &sums[i];
-      }
-      heads.clear();
       std::vector<Complex> closed(loops.size()), singles(singleSlots), exchanges(exchangeSlots);
-      for (int id : activeLoops)
       {
-        const auto [v,line] = loops[id];
-        closed[id] = trace(meson(v),*lines[line],n);
-      }
+        std::map<std::tuple<char,int,int,int>,Tensor> heads;
+        const auto build = [&](int id, const Tensor& tail, Tensor& out) {
+          const auto& p = paths[id];
+          auto& head = heads[{p.flavor,p.from,p.to,p.meson}];
+          if (head.empty())
+          {
+            const auto& line = matrix(data.propagator(p.flavor,times[p.from],times[p.to]));
+            const auto& v = meson(p.meson);
+            if (!pfaffian_detail::spinMultiply(line,v,head,n,false))
+              pfaffian_detail::multiply(line,v,head,n);
+          }
+          pfaffian_detail::multiply(head,tail,out,n);
+        };
+        for (int i : activePaths)
+        {
+          const auto& p = paths[i];
+          if (p.tail == none)
+            lines[i] = &matrix(data.propagator(p.flavor,times[p.from],times[p.to]));
+          else if (!streamed)
+          {
+            build(i,*lines[p.tail],sums[i]);
+            lines[i] = &sums[i];
+          }
+        }
+        if (streamed)
+        {
+          std::vector<Tensor> scratch(schedule.depth);
+          const auto visit = [&](auto&& self, int id, const Tensor& path, int depth) -> void {
+            for (int loop : schedule.loopsOf[id])
+              closed[loop] = trace(meson(loops[loop].first),path,n);
+            if (depth && schedule.mask[id])
+            {
+              const unsigned mask = schedule.mask[id];
+              const int blocks = std::popcount(mask);
+              auto& dst = sums[id];
+              if (blocks == spins*spins)
+              {
+                dst = path;
+                lines[id] = &dst;
+              }
+              else
+              {
+                dst.resize(std::size_t(blocks)*m*m);
+                auto* out = dst.data();
+                for (int b = 0; b < spins*spins; ++b)
+                  if (mask & (1u<<b))
+                  {
+                    const auto* in = path.data()+((b/spins)*n+b%spins)*m;
+                    for (int u = 0; u < m; ++u)
+                      out = std::copy_n(in+u*n,m,out);
+                  }
+              }
+            }
+            for (int child : schedule.children[id])
+            {
+              build(child,path,scratch[depth]);
+              self(self,child,scratch[depth],depth+1);
+            }
+          };
+          for (int i : activePaths)
+            if (paths[i].tail == none) visit(visit,i,*lines[i],0);
+        }
+        else
+          for (int id : activeLoops)
+          {
+            const auto [v,line] = loops[id];
+            closed[id] = trace(meson(v),*lines[line],n);
+          }
+      } // Drop the heads and scratch before allocating the mode panels.
+
+      // Bare matrices are strided by n. Packed path panels are strided by m.
+      const auto spinBlock = [&](int id, int row, int col) -> std::pair<const Complex*,int> {
+        if (lines[id]) return {lines[id]->data()+(row*n+col)*m,n};
+        const unsigned bit = 1u << (row*spins+col);
+        const unsigned mask = schedule.mask.at(id);
+        if (!(mask & bit)) throw std::logic_error("Missing streamed baryon path block");
+        const auto index = std::size_t(std::popcount(mask & (bit-1)));
+        return {sums[id].data()+index*m*m,m};
+      };
 
       // R[k,q] leaves the third leg open at each end. A direct
       // contraction needs only sum R[k,q] P[k,q]. For exchange keep
@@ -1197,6 +1317,8 @@ namespace Hadron
       List uses;
       for (const auto& p : partners) uses.push_back(p.size());
       Counts counts;
+      counts.pathBlocks = schedule.blocks;
+      counts.pathDepth = schedule.depth;
       counts.workspaceBytes = tile.bytes;
       counts.tileWidth = tile.width;
       const auto close = [&](const Tensor& r, const Closures& use) {
@@ -1273,24 +1395,25 @@ namespace Hadron
               {
                 if (previous != edges.first)
                 {
-                  const auto* x = panel(i,edges.first)+a0;
+                  const auto [base,ldx] = spinBlock(edges.first.first,spin[i],edges.first.second);
+                  const auto* x = base+a0;
                   // k=2 stores [i,j,k], k=1 stores [j,k,i].
                   // For k=0 the native order [k,i,j] gives m small
                   // products with L[k,j,a] instead of L[j,k,a].
                   if (k == 0)
                     for (int u = 0; u < m; ++u)
-                      gemm(true,m,w,m,t->data()+u*m*m,x,n,left.data()+u*m*w,w);
+                      gemm(true,m,w,m,t->data()+u*m*m,x,ldx,left.data()+u*m*w,w);
                   else
-                    gemm(k==2,m*m,w,m,t->data(),x,n,left.data(),w);
+                    gemm(k==2,m*m,w,m,t->data(),x,ldx,left.data(),w);
                   previous = edges.first;
                   if (!a0) ++counts.first;
                 }
-                const auto* y = panel(j,edges.second);
+                const auto [y,ldy] = spinBlock(edges.second.first,spin[j],edges.second.second);
                 if (k == 0)
                   for (int u = 0; u < m; ++u)
-                    gemm(true,w,m,m,left.data()+u*m*w,y,n,right.data()+u*w*m,m);
+                    gemm(true,w,m,m,left.data()+u*m*w,y,ldy,right.data()+u*w*m,m);
                 else
-                  gemm(true,m*w,m,m,left.data(),y,n,right.data(),m);
+                  gemm(true,m*w,m,m,left.data(),y,ldy,right.data(),m);
                 if (!a0) ++counts.second;
                 for (const auto& join : consumers)
                 {
@@ -1313,10 +1436,10 @@ namespace Hadron
                     for (auto [p,id] : join.use->direct)
                     {
                       Complex sum{};
-                      const auto* last = lines[p]->data()+offset;
+                      const auto [last,ld] = spinBlock(p,spin[k],join.sourceSpin);
                       for (int u = 0; u < m; ++u)
                         sum = std::inner_product(block.data()+u*m,block.data()+(u+1)*m,
-                                                 last+u*n,sum);
+                                                 last+u*ld,sum);
                       singles[id] += scale*sum;
                     }
                   }

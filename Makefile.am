@@ -93,6 +93,16 @@ nobase_datalibheaders_HEADERS += include/datalib/storage/corr_keys.h include/dat
 
 if WITH_FILEDB
 AM_CPPFLAGS = @FILEDB_CXXFLAGS@
+nobase_datalibheaders_HEADERS += include/datalib/storage/record_stream.h
+libdatalib_serial_a_SOURCES += lib/record_stream.cc
+if BUNDLED_FILEDB
+AM_CPPFLAGS += -DDATALIB_BUNDLED_STREAM
+check_PROGRAMS += record_stream_probe
+record_stream_probe_SOURCES = tests/record_stream_probe.cc
+record_stream_probe_LDFLAGS = @FILEDB_LDFLAGS@
+record_stream_probe_LDADD = libdatalib_serial.a @DATALIB_DEP_LIBS@ @FILEDB_LIBS@
+TESTS += record_stream_probe
+endif
 libdatalib_serial_a_SOURCES += lib/baryon_elem_type.cc lib/meson_elem_type.cc lib/prop_elem_type.cc lib/unsmeared_genprop4_elem.cc lib/unsmeared_meson_elem.cc lib/unsmeared_twoquark_disco.cc lib/twoquark_gamma_util.cc lib/twoquark_operators_util.cc lib/glueball_elem_type.cc lib/tetraquark_elem_type.cc
 nobase_datalibheaders_HEADERS += include/datalib/superb/pfaffian_dense.h \
     include/datalib/superb/pfaffian_baryon_cache.h \
