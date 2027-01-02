@@ -119,6 +119,22 @@ the entire spin matrix. The temporary bound takes the maximum of path
 formation and the subsequent panel reductions. The counts `pathBlocks`
 and `pathDepth` report the retained blocks and scratch depth.
 
+For factored, alternating D0 cubes set `limit.shareD0 = true` together
+with `streamPaths`. A common tensor pointer identifies spatial data shared
+across spin and helicity components. The evaluator checks the two adjacent
+mode swaps against a relative threshold of 10⁻¹² and reports the maximum
+defect as `report.d0Defect`. This tolerance applies to the cube entries.
+Compare the assembled results against ordered evaluation to check
+cancellation effects. Use separate maps for NN exchange and direct
+baryon–meson terms.
+
+For NN, retain one dense mode block per distinct pair of signed spin
+lines, reassemble the weighted open spin matrices and close exchanges
+in their original order. Direct terms can choose any closure. Group by
+the two cubes and cover the remaining triples greedily, preferring the
+most frequently requested pair. Both approaches preserve every flavor
+assignment and weight. This option is off by default.
+
 For legacy SDBs the bundled FILEDB build provides
 [RecordStream](include/datalib/storage/record_stream.h). Construct it with
 a filename and serialized key, test `found()`, decode through the binary

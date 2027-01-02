@@ -42,11 +42,11 @@ namespace Hadron
       std::size_t paths = 0, loops = 0, singles = 0, exchanges = 0, reductions = 0;
     };
     // Opt-in cap for the dense work arrays of the ordered recurrence.
-    struct Workspace { std::size_t bytes; int tile = 64; bool streamPaths = false; };
+    struct Workspace { std::size_t bytes; int tile = 64; bool streamPaths = false; bool shareD0 = false; };
     struct Counts
     {
       std::size_t transformed = 0, triangles = 0, squareWords = 0;
-      double projectionResidual = 0.;
+      double projectionResidual = 0., d0Defect = 0.;
       std::size_t workspaceBytes = 0, pathBlocks = 0, pathDepth = 0;
       int tileWidth = 0;
       pfaffian_detail::baryon_lang::Estimate estimate;
@@ -1053,6 +1053,10 @@ namespace Hadron
         }
       if (!live.empty()) throw std::logic_error("Incomplete exchange plan");
 
+      // The shared D0 schedule replaces the ordered reduction batch with
+      // a cache of unique two-edge joins. Size that cache after spin binding.
+      if (limit.shareD0) return plan;
+
       // A reduction with only direct closures is immediately traced. Only
       // reductions used in exchanges need full spin-mode output matrices.
       if (plan.pending > (capacity-retained)/square) fail();
@@ -1099,6 +1103,239 @@ namespace Hadron
                 for (int q = q0; q < std::min(m,q0+16); ++q) dst[q] = src[q*sq];
               }
       return packed.data();
+    }
+
+    // In a D0 elemental all three legs use the same spatial basis. Check
+    // both generating transpositions on the stored cube before identifying
+    // permutations. Measure the largest defect relative to the largest entry.
+    static double d0Defect(const Tensor& t, int m)
+    {
+      double scale = 0., error = 0.;
+      const auto at = [&](int i, int j, int k) { return t[(std::size_t(i)*m+j)*m+k]; };
+      for (int i = 0; i < m; ++i)
+        for (int j = 0; j < m; ++j)
+          for (int k = 0; k < m; ++k)
+          {
+            const Complex z = at(i,j,k);
+            if (!std::isfinite(std::norm(z))) throw std::invalid_argument("Nonfinite D0 cube");
+            scale = std::max(scale,std::norm(z));
+            if (i <= j) error = std::max(error,std::norm(z+at(j,i,k)));
+            if (j <= k) error = std::max(error,std::norm(z+at(i,k,j)));
+          }
+      return scale ? std::sqrt(error/scale) : 0.;
+    }
+
+    // Each edge specifies an ordered path and its endpoint spins. Moving
+    // helicities and flavor partners can share the same spatial tensor.
+    // Reordering the matched source slots contributes parity(dest). Sorting
+    // the resulting edges together permutes both cubes, cancelling the signs.
+    template<class Block, class Close>
+    void sharedD0(const std::vector<Components>& baryons, int m, const Workspace& limit, std::size_t pending,
+                  const Block& block, const Close& close, std::vector<Complex>& singles,
+                  Counts& counts) const
+    {
+      using Edge = Triple;
+      using Pair = std::array<Edge,2>;
+      using Word = std::array<Edge,3>;
+      struct Join
+      {
+        int sink;
+        Pair edges;
+        int source;
+        auto operator<=>(const Join&) const = default;
+      };
+      struct Output
+      {
+        Tensor open;
+        std::vector<std::pair<Edge,int>> traces;
+      };
+      std::map<const Tensor*,int> ids;
+      std::vector<const Tensor*> cubes;
+      std::vector<int> id(nodes.size(),none);
+      for (int v : activeBaryons)
+      {
+        if (baryons[v].empty()) throw std::invalid_argument("No D0 spin components");
+        for (const auto& c : baryons[v])
+        {
+          auto [it,fresh] = ids.emplace(c.tensor,int(ids.size()));
+          if (fresh)
+          {
+            counts.d0Defect = std::max(counts.d0Defect,d0Defect(*c.tensor,m));
+            if (!(counts.d0Defect <= 1.e-12))
+              throw std::invalid_argument("D0 sharing requires alternating spatial cubes");
+            cubes.push_back(c.tensor);
+          }
+          if (id[v] != none && id[v] != it->second)
+            throw std::invalid_argument("D0 spin coefficients must share a spatial cube");
+          id[v] = it->second;
+        }
+      }
+      const auto visit = [&](const Reduction& r, const auto& use) {
+        const int k = r.k, i = (k+1)%3, j = (k+2)%3;
+        for (const auto& a : baryons[r.sink])
+          for (const auto& b : baryons[r.source])
+          {
+            Pair p{Edge{r.first,a.spin[i],b.spin[r.dest[i]]},
+                   Edge{r.second,a.spin[j],b.spin[r.dest[j]]}};
+            if (p[1] < p[0]) std::swap(p[0],p[1]);
+            use(Join{id[r.sink],p,id[r.source]},a.spin[k],b.spin[r.dest[k]],
+                double(parity(r.dest))*a.weight*b.weight);
+          }
+      };
+
+      const bool exchange = stats.exchanges != 0;
+      std::map<Join,Output> jobs;
+      std::vector<Complex> traces;
+      struct Term { int single, trace; Complex weight; };
+      std::vector<Term> terms;
+      if (exchange)
+      {
+        // NN has only bare closing lines. Keep one mode block per distinct
+        // pair and assemble the open spin matrices in the usual last-use order.
+        if (counts.pathDepth) throw std::invalid_argument("D0 exchange requires bare paths");
+        for (const auto& [r,use] : work)
+          visit(r,[&](const Join& key,int,int,Complex){ jobs.try_emplace(key); });
+      }
+      else
+      {
+        // A complete three-line contraction can close on any edge. For
+        // each pair of cubes, greedily choose the pair covering most of
+        // the remaining triples, preferring shorter paths on ties.
+        std::map<std::pair<int,int>,std::map<Word,int>> groups;
+        for (const auto& [r,use] : work)
+          visit(r,[&](const Join& key,int s,int t,Complex weight) {
+            auto& group = groups[{key.sink,key.source}];
+            for (auto [path,result] : use.direct)
+            {
+              Word word{key.edges[0],key.edges[1],Edge{path,s,t}};
+              std::sort(word.begin(),word.end());
+              auto [it,fresh] = group.emplace(word,int(traces.size()));
+              if (fresh) traces.emplace_back();
+              terms.push_back({result,it->second,weight});
+            }
+          });
+        List length(paths.size());
+        for (int p : activePaths)
+          if (paths[p].tail != none) length[p] = length[paths[p].tail]+1;
+        std::vector<bool> assigned(traces.size());
+        for (const auto& [ends,group] : groups)
+        {
+          std::map<Pair,std::vector<std::pair<Edge,int>>> cover;
+          std::map<int,std::set<Pair>> choices;
+          for (const auto& [word,index] : group)
+            for (int k = 0; k < 3; ++k)
+            {
+              Pair p{word[(k+1)%3],word[(k+2)%3]};
+              if (p[1] < p[0]) std::swap(p[0],p[1]);
+              if (choices[index].insert(p).second) cover[p].emplace_back(word[k],index);
+            }
+          std::map<Pair,int> demand;
+          std::set<std::tuple<int,int,Pair>> order;
+          const auto rank = [&](const Pair& p) {
+            return std::tuple{-demand.at(p),length[p[0][0]]+length[p[1][0]],p};
+          };
+          for (const auto& [p,v] : cover)
+          {
+            demand[p] = int(v.size());
+            order.insert(rank(p));
+          }
+          while (!order.empty())
+          {
+            const Pair p = std::get<2>(*order.begin());
+            auto& output = jobs[{ends.first,p,ends.second}];
+            for (auto [edge,index] : cover.at(p))
+              if (!assigned[index])
+              {
+                assigned[index] = true;
+                output.traces.emplace_back(edge,index);
+                for (const auto& q : choices.at(index))
+                {
+                  order.erase(rank(q));
+                  if (--demand.at(q)) order.insert(rank(q));
+                }
+              }
+          }
+        }
+        if (std::find(assigned.begin(),assigned.end(),false) != assigned.end())
+          throw std::logic_error("Unassigned D0 contraction");
+      }
+
+      // Count storage in mode blocks. Two panels and a closing block are
+      // freed before assembling one full R and the live exchange matrices.
+      const int n = 4*m;
+      const std::size_t plane = std::size_t(m)*m;
+      const auto capacity = limit.bytes/sizeof(Complex)/plane;
+      const auto fixed = counts.pathBlocks + (exchange ? jobs.size() : 0);
+      const auto live = exchange ? (pending+1)*16 : 0;
+      if (capacity < fixed + std::max<std::size_t>(live,3))
+        throw std::invalid_argument("pfaffian_baryon_mib too small for shared D0 contractions");
+      const int width = int(std::min<std::size_t>(std::min(m,limit.tile),(capacity-fixed-1)/2));
+      counts.tileWidth = width;
+      const auto peak = fixed + std::max<std::size_t>(live,2*width+1);
+      counts.workspaceBytes = std::max(counts.workspaceBytes,peak*plane*sizeof(Complex));
+      const auto get = [&](Edge e) { return block(e[0],e[1],e[2]); };
+      {
+        Tensor left(width*plane), right(width*plane), temp(plane);
+        for (auto begin = jobs.begin(); begin != jobs.end(); )
+        {
+          const int v = begin->first.sink;
+          auto end = begin;
+          while (end != jobs.end() && end->first.sink == v) ++end;
+          for (int a = 0; a < m; a += width)
+          {
+            const int w = std::min(width,m-a);
+            Pair prev{Edge{none,none,none},Edge{none,none,none}};
+            for (auto it = begin; it != end; ++it)
+            {
+              auto& [key,out] = *it;
+              const auto& p = key.edges;
+              if (p[0] != prev[0])
+              {
+                const auto [x,ld] = get(p[0]);
+                gemm(true,m*m,w,m,cubes[v]->data(),x+a,ld,left.data(),w);
+                if (!a) ++counts.first;
+              }
+              if (p != prev)
+              {
+                const auto [y,ld] = get(p[1]);
+                gemm(true,m*w,m,m,left.data(),y,ld,right.data(),m);
+                if (!a) ++counts.second;
+              }
+              prev = p;
+              if (!a) ++counts.joins;
+              if (exchange && !a) out.open.resize(plane);
+              auto* r = exchange ? out.open.data() : temp.data();
+              gemm(false,m,m,w*m,right.data(),cubes[key.source]->data()+a*plane,m,r,m,exchange && a);
+              for (auto [e,index] : out.traces)
+              {
+                const auto [last,ld] = get(e);
+                Complex sum{};
+                for (int u = 0; u < m; ++u)
+                  sum = std::inner_product(r+u*m,r+(u+1)*m,last+u*ld,sum);
+                traces[index] += sum;
+              }
+            }
+          }
+          begin = end;
+        }
+      }
+      if (exchange)
+      {
+        Tensor matrix(std::size_t(n)*n);
+        for (const auto& [r,use] : work)
+        {
+          std::fill(matrix.begin(),matrix.end(),Complex{});
+          visit(r,[&](const Join& key,int s,int t,Complex weight) {
+            const auto& open = jobs.at(key).open;
+            for (int u = 0; u < m; ++u)
+              for (int v = 0; v < m; ++v)
+                matrix[(s*m+u)*n+t*m+v] += weight*open[u*m+v];
+          });
+          close(matrix,use);
+        }
+      }
+      else
+        for (const auto& term : terms) singles[term.single] += term.weight*traces[term.trace];
     }
 
   public:
@@ -1155,6 +1392,8 @@ namespace Hadron
         throw std::invalid_argument("Baryon block exceeds integer indexing range");
       if (limit && limit->streamPaths && (project || !activeTriples.empty()))
         throw std::invalid_argument("Streamed paths require an ordered one- or two-baryon plan");
+      if (limit && limit->shareD0 && (!limit->streamPaths || !split))
+        throw std::invalid_argument("Shared D0 contractions require streamed paths and explicit spin blocks");
       TilePlan tile = limit && !limit->streamPaths ? tilePlan(m,n,*limit) : TilePlan{};
       const auto matrix = [&](const Tensor& t) -> const Tensor& {
         if (t.size() != square) throw std::invalid_argument("Wrong baryon line matrix shape");
@@ -1341,139 +1580,144 @@ namespace Hadron
         }
       };
 
-      // Group requests for a fixed sink and free leg. Reuse both
-      // transformed prefixes across permutations, sources and keys.
-      // Chunk large groups so live rank-two outputs stay bounded.
-      const auto panelSize = std::size_t(tile.width)*m*m;
-      Tensor left(limit ? panelSize : (work.empty() ? 0 : cube)), right(left.size());
-      Tensor sinkScratch, sourceScratch(panelSize), block(tile.width ? m*m : 0);
-      for (auto begin = work.begin(); begin != work.end(); )
+      if (limit && limit->shareD0)
+        sharedD0(baryons,m,*limit,tile.pending,spinBlock,close,singles,counts);
+      else
       {
-        const auto& first = begin->first;
-        const int k = first.k, i = (k+1)%3, j = (k+2)%3;
-        auto end = begin;
-        int total = 0;
-        while (end != work.end() && end->first.sink == first.sink &&
-               end->first.k == k && total < tile.batch) { ++end; ++total; }
-        std::vector<Tensor> matrices(total);
-        struct Join
+        // Group requests for a fixed sink and free leg. Reuse both
+        // transformed prefixes across permutations, sources and keys.
+        // Chunk large groups so live rank-two outputs stay bounded.
+        const auto panelSize = std::size_t(tile.width)*m*m;
+        Tensor left(limit ? panelSize : (work.empty() ? 0 : cube)), right(left.size());
+        Tensor sinkScratch, sourceScratch(panelSize), block(tile.width ? m*m : 0);
+        for (auto begin = work.begin(); begin != work.end(); )
         {
-          int index;
-          Triple axes;
-          int sourceSpin;
-          const Tensor* source;
-          Complex weight;
-          const Closures* use;
-        };
-        using Edge = std::pair<int,int>; // path ID and destination spin
-        std::map<std::pair<Edge,Edge>,std::vector<Join>> requests;
-        int index = 0;
-        for (auto it = begin; it != end; ++it,++index)
-        {
-          const auto& r = it->first;
-          const int a = r.dest[i], b = r.dest[j], q = r.dest[k];
-          if (!limit || !it->second.cross.empty()) matrices[index].resize(square);
-          for (const auto& [spin,t,weight] : baryons[r.source])
-            requests[{{r.first,spin[a]},{r.second,spin[b]}}].push_back(
-                {index,{a,b,q},spin[q],t,weight,&it->second});
-        }
-        for (const auto& [spin,t,weight] : baryons[first.sink])
-        {
-          const auto panel = [&](int slot, Edge e) {
-            return lines[e.first]->data() + (spin[slot]*n + e.second)*m;
-          };
-          if (limit)
+          const auto& first = begin->first;
+          const int k = first.k, i = (k+1)%3, j = (k+2)%3;
+          auto end = begin;
+          int total = 0;
+          while (end != work.end() && end->first.sink == first.sink &&
+                 end->first.k == k && total < tile.batch) { ++end; ++total; }
+          std::vector<Tensor> matrices(total);
+          struct Join
           {
-            // Tile the contracted destination mode a. This streams the
-            // matching source rows just once per join, even for permuted
-            // axes. The first two products need no permuted sink cube.
-            for (int a0 = 0; a0 < m; a0 += tile.width)
+            int index;
+            Triple axes;
+            int sourceSpin;
+            const Tensor* source;
+            Complex weight;
+            const Closures* use;
+          };
+          using Edge = std::pair<int,int>; // path ID and destination spin
+          std::map<std::pair<Edge,Edge>,std::vector<Join>> requests;
+          int index = 0;
+          for (auto it = begin; it != end; ++it,++index)
+          {
+            const auto& r = it->first;
+            const int a = r.dest[i], b = r.dest[j], q = r.dest[k];
+            if (!limit || !it->second.cross.empty()) matrices[index].resize(square);
+            for (const auto& [spin,t,weight] : baryons[r.source])
+              requests[{{r.first,spin[a]},{r.second,spin[b]}}].push_back(
+                  {index,{a,b,q},spin[q],t,weight,&it->second});
+          }
+          for (const auto& [spin,t,weight] : baryons[first.sink])
+          {
+            const auto panel = [&](int slot, Edge e) {
+              return lines[e.first]->data() + (spin[slot]*n + e.second)*m;
+            };
+            if (limit)
             {
-              const int w = std::min(tile.width,m-a0);
-              Edge previous{none,none};
-              for (const auto& [edges,consumers] : requests)
+              // Tile the contracted destination mode a. This streams the
+              // matching source rows just once per join, even for permuted
+              // axes. The first two products need no permuted sink cube.
+              for (int a0 = 0; a0 < m; a0 += tile.width)
               {
-                if (previous != edges.first)
+                const int w = std::min(tile.width,m-a0);
+                Edge previous{none,none};
+                for (const auto& [edges,consumers] : requests)
                 {
-                  const auto [base,ldx] = spinBlock(edges.first.first,spin[i],edges.first.second);
-                  const auto* x = base+a0;
-                  // k=2 stores [i,j,k], k=1 stores [j,k,i].
-                  // For k=0 the native order [k,i,j] gives m small
-                  // products with L[k,j,a] instead of L[j,k,a].
+                  if (previous != edges.first)
+                  {
+                    const auto [base,ldx] = spinBlock(edges.first.first,spin[i],edges.first.second);
+                    const auto* x = base+a0;
+                    // k=2 stores [i,j,k], k=1 stores [j,k,i].
+                    // For k=0 the native order [k,i,j] gives m small
+                    // products with L[k,j,a] instead of L[j,k,a].
+                    if (k == 0)
+                      for (int u = 0; u < m; ++u)
+                        gemm(true,m,w,m,t->data()+u*m*m,x,ldx,left.data()+u*m*w,w);
+                    else
+                      gemm(k==2,m*m,w,m,t->data(),x,ldx,left.data(),w);
+                    previous = edges.first;
+                    if (!a0) ++counts.first;
+                  }
+                  const auto [y,ldy] = spinBlock(edges.second.first,spin[j],edges.second.second);
                   if (k == 0)
                     for (int u = 0; u < m; ++u)
-                      gemm(true,m,w,m,t->data()+u*m*m,x,ldx,left.data()+u*m*w,w);
+                      gemm(true,w,m,m,left.data()+u*m*w,y,ldy,right.data()+u*w*m,m);
                   else
-                    gemm(k==2,m*m,w,m,t->data(),x,ldx,left.data(),w);
-                  previous = edges.first;
-                  if (!a0) ++counts.first;
-                }
-                const auto [y,ldy] = spinBlock(edges.second.first,spin[j],edges.second.second);
-                if (k == 0)
-                  for (int u = 0; u < m; ++u)
-                    gemm(true,w,m,m,left.data()+u*m*w,y,ldy,right.data()+u*w*m,m);
-                else
-                  gemm(true,m*w,m,m,left.data(),y,ldy,right.data(),m);
-                if (!a0) ++counts.second;
-                for (const auto& join : consumers)
-                {
-                  const auto* a = sourcePanel(*join.source,join.axes,m,a0,w,sourceScratch);
-                  gemm(false,m,m,w*m,right.data(),a,m,block.data(),m);
-                  if (!a0) ++counts.joins;
-                  const auto scale = weight*join.weight;
-                  const int offset = (spin[k]*n+join.sourceSpin)*m;
-                  auto& r = matrices[join.index];
-                  if (!r.empty())
+                    gemm(true,m*w,m,m,left.data(),y,ldy,right.data(),m);
+                  if (!a0) ++counts.second;
+                  for (const auto& join : consumers)
                   {
-                    for (int u = 0; u < m; ++u)
-                      for (int v = 0; v < m; ++v)
-                        r[offset+u*n+v] += scale*block[u*m+v];
-                  }
-                  else
-                  {
-                    // Direct-only reductions have no later matrix user.
-                    // Close each spin block now, including every path.
-                    for (auto [p,id] : join.use->direct)
+                    const auto* a = sourcePanel(*join.source,join.axes,m,a0,w,sourceScratch);
+                    gemm(false,m,m,w*m,right.data(),a,m,block.data(),m);
+                    if (!a0) ++counts.joins;
+                    const auto scale = weight*join.weight;
+                    const int offset = (spin[k]*n+join.sourceSpin)*m;
+                    auto& r = matrices[join.index];
+                    if (!r.empty())
                     {
-                      Complex sum{};
-                      const auto [last,ld] = spinBlock(p,spin[k],join.sourceSpin);
                       for (int u = 0; u < m; ++u)
-                        sum = std::inner_product(block.data()+u*m,block.data()+(u+1)*m,
-                                                 last+u*ld,sum);
-                      singles[id] += scale*sum;
+                        for (int v = 0; v < m; ++v)
+                          r[offset+u*n+v] += scale*block[u*m+v];
+                    }
+                    else
+                    {
+                      // Direct-only reductions have no later matrix user.
+                      // Close each spin block now, including every path.
+                      for (auto [p,id] : join.use->direct)
+                      {
+                        Complex sum{};
+                        const auto [last,ld] = spinBlock(p,spin[k],join.sourceSpin);
+                        for (int u = 0; u < m; ++u)
+                          sum = std::inner_product(block.data()+u*m,block.data()+(u+1)*m,
+                                                   last+u*ld,sum);
+                        singles[id] += scale*sum;
+                      }
                     }
                   }
                 }
               }
+              continue;
             }
-            continue;
-          }
-          const auto* s = orient(*t,{i,j,k},m,sinkScratch);
-          Edge previous{none,none};
-          for (const auto& [edges,consumers] : requests)
-          {
-            // S[i,j,k] X[i,a] -> L[j,k,a], L[j,k,a] Y[j,b] -> H[k,a,b].
-            if (previous != edges.first)
+            const auto* s = orient(*t,{i,j,k},m,sinkScratch);
+            Edge previous{none,none};
+            for (const auto& [edges,consumers] : requests)
             {
-              gemm(true,m*m,m,m,s,panel(i,edges.first),n,left.data(),m);
-              previous = edges.first;
-              ++counts.first;
-            }
-            gemm(true,m*m,m,m,left.data(),panel(j,edges.second),n,right.data(),m);
-            ++counts.second;
-            for (const auto& join : consumers)
-            {
-              const auto* a = orient(*join.source,join.axes,m,sourceScratch);
-              auto* out = matrices[join.index].data() + (spin[k]*n+join.sourceSpin)*m;
-              gemm(false,m,m,m*m,right.data(),a,m,out,n,true);
-              ++counts.joins;
+              // S[i,j,k] X[i,a] -> L[j,k,a], L[j,k,a] Y[j,b] -> H[k,a,b].
+              if (previous != edges.first)
+              {
+                gemm(true,m*m,m,m,s,panel(i,edges.first),n,left.data(),m);
+                previous = edges.first;
+                ++counts.first;
+              }
+              gemm(true,m*m,m,m,left.data(),panel(j,edges.second),n,right.data(),m);
+              ++counts.second;
+              for (const auto& join : consumers)
+              {
+                const auto* a = orient(*join.source,join.axes,m,sourceScratch);
+                auto* out = matrices[join.index].data() + (spin[k]*n+join.sourceSpin)*m;
+                gemm(false,m,m,m*m,right.data(),a,m,out,n,true);
+                ++counts.joins;
+              }
             }
           }
+          index = 0;
+          for (auto it = begin; it != end; ++it,++index)
+            if (!matrices[index].empty()) close(matrices[index],it->second);
+          begin = end;
         }
-        index = 0;
-        for (auto it = begin; it != end; ++it,++index)
-          if (!matrices[index].empty()) close(matrices[index],it->second);
-        begin = end;
       }
       if (limit && counts.peakExchange != tile.pending)
         throw std::logic_error("Incorrect bounded exchange plan");
